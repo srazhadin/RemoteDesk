@@ -1,10 +1,13 @@
 """Persistent settings stored in %APPDATA%\\RemoteDesk\\config.json."""
+import hashlib
+import hmac
 import json
 import os
 import secrets
 import socket
 import sys
 import threading
+import time
 
 from . import GITHUB_REPO
 from .net import DIRECT_PORT, RELAY_PORT
@@ -35,8 +38,17 @@ DEFAULTS = {
     "github_repo": GITHUB_REPO,
     "auto_check_updates": True,
     "recent": [],          # [{"target": "...", "name": "..."}]
+    "trusted_peers": {},   # {peer_id: {"name": ..., "token_hash": ..., "perms": ..., "added_at": ...}}
+    "trusted_tokens": {},  # {normalized_target: token}
     "download_dir": os.path.join(os.path.expanduser("~"), "Downloads"),
 }
+
+
+def _norm_target(target):
+    t = str(target or "").strip()
+    if t.replace(" ", "").isdigit():
+        return t.replace(" ", "")
+    return t
 
 
 class Config:
@@ -95,6 +107,81 @@ class Config:
         rec.insert(0, {"target": target, "name": name})
         self.data["recent"] = rec[:20]
         self.save()
+
+    # ------------------------------------------------------------------ trusted peers
+    def grant_trusted_peer(self, peer_id, name, perms):
+        pid = str(peer_id or "").strip()
+        if not pid:
+            return ""
+        token = secrets.token_hex(32)
+        token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        peers = dict(self.data.get("trusted_peers") or {})
+        peers[pid] = {
+            "name": str(name or pid),
+            "token_hash": token_hash,
+            "perms": dict(perms or {}),
+            "added_at": time.time(),
+        }
+        self.data["trusted_peers"] = peers
+        self.save()
+        return token
+
+    def verify_trusted_peer(self, peer_id, token):
+        pid = str(peer_id or "").strip()
+        if not pid or not token:
+            return None
+        peers = self.data.get("trusted_peers") or {}
+        entry = peers.get(pid)
+        if not isinstance(entry, dict):
+            return None
+        expected = entry.get("token_hash") or ""
+        actual = hashlib.sha256(str(token).encode("utf-8")).hexdigest()
+        if expected and hmac.compare_digest(actual, expected):
+            return entry
+        return None
+
+    def is_trusted_peer(self, peer_id):
+        return str(peer_id or "").strip() in (self.data.get("trusted_peers") or {})
+
+    def revoke_trusted_peer(self, peer_id):
+        pid = str(peer_id or "").strip()
+        peers = dict(self.data.get("trusted_peers") or {})
+        if pid in peers:
+            del peers[pid]
+            self.data["trusted_peers"] = peers
+            self.save()
+
+    def save_trust_token(self, keys, token):
+        if not token:
+            return
+        tokens = dict(self.data.get("trusted_tokens") or {})
+        changed = False
+        for k in keys:
+            nk = _norm_target(k)
+            if nk and tokens.get(nk) != token:
+                tokens[nk] = token
+                changed = True
+        if changed:
+            self.data["trusted_tokens"] = tokens
+            self.save()
+
+    def get_trust_token(self, target):
+        nk = _norm_target(target)
+        if not nk:
+            return ""
+        return (self.data.get("trusted_tokens") or {}).get(nk, "")
+
+    def remove_trust_token(self, keys):
+        tokens = dict(self.data.get("trusted_tokens") or {})
+        changed = False
+        for k in keys:
+            nk = _norm_target(k)
+            if nk and nk in tokens:
+                del tokens[nk]
+                changed = True
+        if changed:
+            self.data["trusted_tokens"] = tokens
+            self.save()
 
 
 def format_id(i):

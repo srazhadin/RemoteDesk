@@ -58,11 +58,12 @@ QUALITY_NAMES = {
 class ViewerSession:
     """Network side of an outgoing session. UI calls are marshalled via app.ui()."""
 
-    def __init__(self, app, target, code):
+    def __init__(self, app, target, code, trust_token=""):
         self.app = app
         self.cfg = app.cfg
         self.target = target.strip()
         self.code = code.strip()
+        self.trust_token = trust_token or app.cfg.get_trust_token(self.target)
         self.conn = None
         self.window = None
         self.status_dialog = None
@@ -128,8 +129,10 @@ class ViewerSession:
             self.conn = SecureConn(sock, "viewer")
             self._status("Установка защищённого соединения...")
             self.conn.handshake()
-            self.conn.send_json({"t": "hello", "name": self.cfg["name"], "id": self.cfg["id"],
-                                 "code": self.code})
+            hello = {"t": "hello", "name": self.cfg["name"], "id": self.cfg["id"], "code": self.code}
+            if self.trust_token:
+                hello["trust_token"] = self.trust_token
+            self.conn.send_json(hello)
             self.conn.sock.settimeout(120)
             while True:
                 kind, payload = self.conn.recv()
@@ -149,6 +152,10 @@ class ViewerSession:
             self.monitors = m.get("monitors", [])
             self.remote_name = m.get("name") or self.remote_name
             self.remote_id = m.get("id", "")
+            if m.get("trust_token"):
+                self.cfg.save_trust_token([self.target, self.remote_id], m["trust_token"])
+                self.app.ui(self.app.refresh_recent)
+                self.app.ui(self.app._update_trust_hint)
             self.app.ui(self._on_accepted)
             self.conn.send_json({"t": "settings", "quality": self.cfg["quality"]})
             threading.Thread(target=self._ping_loop, daemon=True).start()
@@ -333,6 +340,18 @@ class ViewerSession:
             self.app.ui(lambda: self.window and self.window.set_hover_protected(bool(m.get("state"))))
         elif t == "protected_notice":
             self.app.ui(lambda: self.window and self.window.show_toast(m.get("msg", "Настройки защищены")))
+        elif t == "grant_trust":
+            tok = m.get("token")
+            if tok:
+                self.cfg.save_trust_token([self.target, self.remote_id, m.get("id", "")], tok)
+                self.app.ui(self.app.refresh_recent)
+                self.app.ui(self.app._update_trust_hint)
+                self.app.ui(lambda: self.window and self.window.show_toast("⚡ Автоподключение без кода разрешено"))
+        elif t == "revoke_trust":
+            self.cfg.remove_trust_token([self.target, self.remote_id, m.get("id", "")])
+            self.app.ui(self.app.refresh_recent)
+            self.app.ui(self.app._update_trust_hint)
+            self.app.ui(lambda: self.window and self.window.show_toast("Автоподключение отключено удалённым ПК"))
         elif t in ("ls_result", "fs_error", "fs_ok", "file_begin", "file_end", "file_error",
                    "put_ready", "put_done"):
             self._file_msg(m)

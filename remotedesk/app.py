@@ -155,6 +155,7 @@ class App:
         ttk.Label(right, text="ID или IP-адрес удалённого компьютера:", style="Muted.TLabel").pack(
             anchor="w", pady=(12, 2))
         self.target_var = tk.StringVar()
+        self.target_var.trace_add("write", lambda *_: self._update_trust_hint())
         te = ttk.Entry(right, textvariable=self.target_var, font=("Segoe UI", 14))
         te.pack(fill="x")
         te.bind("<Return>", lambda e: self.connect())
@@ -166,16 +167,20 @@ class App:
         ce.bind("<Return>", lambda e: self.connect())
         ttk.Button(right, text="Подключиться  ➜", style="Accent.TButton", command=self.connect).pack(
             fill="x", pady=(14, 0))
-        ttk.Label(right, text="После подключения удалённый пользователь должен подтвердить доступ.",
-                  style="Muted.TLabel", wraplength=380).pack(anchor="w", pady=(8, 0))
+        self.trust_hint_label = ttk.Label(
+            right, text="После подключения удалённый пользователь должен подтвердить доступ.",
+            style="Muted.TLabel", wraplength=380)
+        self.trust_hint_label.pack(anchor="w", pady=(8, 0))
 
-        # ---- bottom: recent + LAN
+        # ---- bottom: recent + LAN + trusted
         nb = ttk.Notebook(body)
         nb.grid(row=1, column=0, columnspan=2, sticky="nsew", pady=(14, 0))
         rec = ttk.Frame(nb, style="Panel.TFrame")
         lan = ttk.Frame(nb, style="Panel.TFrame")
+        tr = ttk.Frame(nb, style="Panel.TFrame")
         nb.add(rec, text="Недавние сеансы")
         nb.add(lan, text="Локальная сеть")
+        nb.add(tr, text="Доверенные ПК")
         self.recent_tree = self._tree(rec, ("Адрес", "Имя"))
         self.recent_tree.bind("<Double-1>", lambda e: self._pick(self.recent_tree))
         rb = ttk.Frame(rec, style="Panel.TFrame")
@@ -186,7 +191,12 @@ class App:
         lb = ttk.Frame(lan, style="Panel.TFrame")
         lb.pack(fill="x", padx=6, pady=(0, 6))
         ttk.Button(lb, text="⟳ Поиск", command=self.scan_lan).pack(side="right")
+        self.trusted_tree = self._tree(tr, ("ID", "Имя", "Права"))
+        tb = ttk.Frame(tr, style="Panel.TFrame")
+        tb.pack(fill="x", padx=6, pady=(0, 6))
+        ttk.Button(tb, text="Запретить автоподключение", command=self._revoke_selected_trusted).pack(side="right")
         self.refresh_recent()
+        self.refresh_trusted()
 
         self.statusbar = ttk.Label(self.root, text="Готово", style="MutedBg.TLabel", padding=(14, 0, 14, 6))
         self.statusbar.pack(fill="x")
@@ -208,7 +218,49 @@ class App:
     def refresh_recent(self):
         self.recent_tree.delete(*self.recent_tree.get_children())
         for r in self.cfg["recent"]:
-            self.recent_tree.insert("", "end", values=(r.get("target", ""), r.get("name", "")))
+            target = r.get("target", "")
+            name = r.get("name", "")
+            if self.cfg.get_trust_token(target):
+                name = f"⚡ {name}" if name else "⚡ Доверенный"
+            self.recent_tree.insert("", "end", values=(target, name))
+
+    def refresh_trusted(self):
+        if not hasattr(self, "trusted_tree"):
+            return
+        self.trusted_tree.delete(*self.trusted_tree.get_children())
+        perm_names = {"control": "управление", "clipboard": "буфер", "files": "файлы", "system": "блокировка"}
+        for pid, entry in (self.cfg["trusted_peers"] or {}).items():
+            if not isinstance(entry, dict):
+                continue
+            p = entry.get("perms") or {}
+            p_str = ", ".join(lbl for k, lbl in perm_names.items() if p.get(k)) or "просмотр"
+            self.trusted_tree.insert("", "end", iid=pid, values=(format_id(pid), entry.get("name", pid), p_str))
+
+    def _revoke_selected_trusted(self):
+        sel = self.trusted_tree.selection()
+        if not sel:
+            return
+        for pid in sel:
+            self.cfg.revoke_trusted_peer(pid)
+            for s in list(self.host.sessions):
+                if str(s.peer_id) == str(pid):
+                    s.send_safe({"t": "revoke_trust", "id": self.cfg["id"]})
+        self.refresh_trusted()
+
+    def _update_trust_hint(self):
+        if not hasattr(self, "trust_hint_label"):
+            return
+        target = self.target_var.get().strip()
+        if target and self.cfg.get_trust_token(target):
+            self.trust_hint_label.configure(
+                text="⚡ Доверенный ПК — можно подключиться автоматически без кода!",
+                foreground=GREEN,
+            )
+        else:
+            self.trust_hint_label.configure(
+                text="После подключения удалённый пользователь должен подтвердить доступ.",
+                foreground=MUTED,
+            )
 
     def _remove_recent(self):
         sel = self.recent_tree.selection()
@@ -307,11 +359,12 @@ class App:
         if not target:
             messagebox.showwarning(APP_NAME, "Введите ID или IP-адрес удалённого компьютера", parent=self.root)
             return
-        if not code:
+        token = self.cfg.get_trust_token(target)
+        if not code and not token:
             messagebox.showwarning(APP_NAME, "Введите код сессии, который отображается на удалённом компьютере",
                                    parent=self.root)
             return
-        ViewerSession(self, target, code).start()
+        ViewerSession(self, target, code, trust_token=token).start()
 
     # ------------------------------------------------------------------ incoming: consent
     def ask_consent(self, session, answer):
@@ -523,7 +576,7 @@ class ConsentDialog:
         w.configure(bg=PANEL)
         w.resizable(False, False)
         w.attributes("-topmost", True)
-        center(w, 470, 390)
+        center(w, 470, 425)
         w.protocol("WM_DELETE_WINDOW", self.reject)
         ttk.Label(w, text="⚠ Запрос на удалённый доступ", style="Title.TLabel").pack(anchor="w", padx=18, pady=(16, 6))
         info = (f"Пользователь «{session.peer_name}» (ID {format_id(session.peer_id)})\n"
@@ -539,8 +592,13 @@ class ConsentDialog:
             v = tk.BooleanVar(value=DEFAULT_PERMS[k])
             self.vars[k] = v
             ttk.Checkbutton(w, text=text, variable=v).pack(anchor="w", padx=26)
+        self.remember_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            w, text="⚡ Запомнить этот ПК (автоподключение без кода и подтверждения)",
+            variable=self.remember_var,
+        ).pack(anchor="w", padx=18, pady=(10, 0))
         ttk.Label(w, text="Разрешайте доступ только тем, кого вы знаете!", style="Muted.TLabel",
-                  foreground=ACCENT).pack(anchor="w", padx=18, pady=(10, 0))
+                  foreground=ACCENT).pack(anchor="w", padx=18, pady=(8, 0))
         btns = ttk.Frame(w, style="Panel.TFrame")
         btns.pack(fill="x", padx=18, pady=14, side="bottom")
         self.reject_btn = ttk.Button(btns, text=f"Отклонить ({self.left})", command=self.reject)
@@ -564,7 +622,7 @@ class ConsentDialog:
             return
         self.win.after(1000, self._tick)
 
-    def _finish(self, perms):
+    def _finish(self, perms, remember=False):
         if self.done:
             return
         self.done = True
@@ -573,13 +631,13 @@ class ConsentDialog:
             self.win.destroy()
         except tk.TclError:
             pass
-        self.answer(perms)
+        self.answer(perms, remember)
 
     def accept(self):
-        self._finish({k: v.get() for k, v in self.vars.items()})
+        self._finish({k: v.get() for k, v in self.vars.items()}, bool(self.remember_var.get()))
 
     def reject(self):
-        self._finish(None)
+        self._finish(None, False)
 
     def cancelled_by_peer(self):
         self.done = True
@@ -604,7 +662,7 @@ class SessionPanel:
         w.protocol("WM_DELETE_WINDOW", self.disconnect)
         w.update_idletasks()
         sw = w.winfo_screenwidth()
-        w.geometry(f"330x300+{sw - 350}+40")
+        w.geometry(f"340x335+{sw - 360}+40")
         tk.Frame(w, bg=ACCENT, height=4).pack(fill="x")
         ttk.Label(w, text="● К вам подключены", style="Title.TLabel", foreground=ACCENT).pack(
             anchor="w", padx=14, pady=(10, 0))
@@ -619,6 +677,11 @@ class SessionPanel:
             v = tk.BooleanVar(value=session.perms.get(k, False))
             self.vars[k] = v
             ttk.Checkbutton(w, text=text, variable=v, command=self._perms_changed).pack(anchor="w", padx=18)
+        self.trust_var = tk.BooleanVar(value=app.cfg.is_trusted_peer(session.peer_id))
+        ttk.Checkbutton(
+            w, text="⚡ Автоподключение без кода",
+            variable=self.trust_var, command=self._trust_changed,
+        ).pack(anchor="w", padx=18, pady=(8, 0))
         btns = ttk.Frame(w, style="Panel.TFrame")
         btns.pack(fill="x", padx=14, pady=12, side="bottom")
         ttk.Button(btns, text="💬 Чат", command=lambda: self.chat.show()).pack(side="left")
@@ -639,6 +702,12 @@ class SessionPanel:
 
     def _perms_changed(self):
         self.session.set_perms({k: v.get() for k, v in self.vars.items()})
+
+    def _trust_changed(self):
+        if self.trust_var.get():
+            self.session.grant_trust()
+        else:
+            self.session.revoke_trust()
 
     def disconnect(self):
         self.session.close("Удалённый пользователь завершил сеанс")

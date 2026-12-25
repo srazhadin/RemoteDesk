@@ -286,6 +286,17 @@ class HostSession(threading.Thread):
             self._release_all()
         self.send_safe({"t": "perms", "perms": self.perms})
 
+    def grant_trust(self):
+        token = self.service.cfg.grant_trusted_peer(self.peer_id, self.peer_name, self.perms)
+        if token:
+            self.send_safe({"t": "grant_trust", "token": token, "id": self.service.cfg["id"]})
+            self.app.ui(self.app.refresh_trusted)
+
+    def revoke_trust(self):
+        self.service.cfg.revoke_trusted_peer(self.peer_id)
+        self.send_safe({"t": "revoke_trust", "id": self.service.cfg["id"]})
+        self.app.ui(self.app.refresh_trusted)
+
     # ------------------------------------------------------------------ main
     def run(self):
         try:
@@ -297,37 +308,54 @@ class HostSession(threading.Thread):
                 return
             self.peer_name = str(hello.get("name", "?"))[:64]
             self.peer_id = str(hello.get("id", "?"))[:16]
-            ok, err = self.service.check_code(hello.get("code"))
-            if not ok:
-                self.send_safe({"t": "reject", "reason": err})
-                return
-            self.send_safe({"t": "waiting"})
-            # ---- ask the local user for confirmation (mandatory) ----
-            done = threading.Event()
-            result = {}
 
-            def answer(perms):
-                result["perms"] = perms
-                done.set()
-
-            self.app.ui(self.app.ask_consent, self, answer)
-            self.conn.sock.settimeout(10)
-            while not done.wait(0.3):
-                if self._stop.is_set():
-                    self.app.ui(self.app.cancel_consent, self)
+            trusted = self.service.cfg.verify_trusted_peer(self.peer_id, hello.get("trust_token"))
+            granted_token = None
+            if trusted is not None:
+                perms = dict(trusted.get("perms") or DEFAULT_PERMS)
+                if trusted.get("name") != self.peer_name:
+                    trusted["name"] = self.peer_name
+                    self.service.cfg.save()
+            else:
+                if not str(hello.get("code") or "").strip():
+                    self.send_safe({"t": "reject", "reason": "Автоподключение не разрешено на этом ПК. Введите 6-значный код сессии."})
                     return
-                # detect the viewer cancelling while we wait
-                readable, _, _ = select.select([self.conn.sock], [], [], 0.2)
-                if readable:
-                    kind, payload = self.conn.recv()
-                    msg = json.loads(payload.decode()) if kind == b"J" else {}
-                    if msg.get("t") == "bye":
+                ok, err = self.service.check_code(hello.get("code"))
+                if not ok:
+                    self.send_safe({"t": "reject", "reason": err})
+                    return
+                self.send_safe({"t": "waiting"})
+                # ---- ask the local user for confirmation ----
+                done = threading.Event()
+                result = {}
+
+                def answer(p, remember=False):
+                    result["perms"] = p
+                    result["remember"] = bool(remember)
+                    done.set()
+
+                self.app.ui(self.app.ask_consent, self, answer)
+                self.conn.sock.settimeout(10)
+                while not done.wait(0.3):
+                    if self._stop.is_set():
                         self.app.ui(self.app.cancel_consent, self)
                         return
-            perms = result.get("perms")
-            if not perms:
-                self.send_safe({"t": "reject", "reason": "Удалённый пользователь отклонил подключение"})
-                return
+                    # detect the viewer cancelling while we wait
+                    readable, _, _ = select.select([self.conn.sock], [], [], 0.2)
+                    if readable:
+                        kind, payload = self.conn.recv()
+                        msg = json.loads(payload.decode()) if kind == b"J" else {}
+                        if msg.get("t") == "bye":
+                            self.app.ui(self.app.cancel_consent, self)
+                            return
+                perms = result.get("perms")
+                if not perms:
+                    self.send_safe({"t": "reject", "reason": "Удалённый пользователь отклонил подключение"})
+                    return
+                if result.get("remember"):
+                    granted_token = self.service.cfg.grant_trusted_peer(self.peer_id, self.peer_name, perms)
+                    self.app.ui(self.app.refresh_trusted)
+
             self.perms = perms
             self.conn.sock.settimeout(None)
             with mss.mss() as s:
@@ -335,9 +363,12 @@ class HostSession(threading.Thread):
                              "left": m["left"], "top": m["top"]}
                             for i, m in enumerate(s.monitors[1:], start=1)]
             self.monitor_geom = monitors[0] if monitors else None
-            self.send_safe({"t": "accept", "perms": self.perms, "monitors": monitors,
-                            "name": self.service.cfg["name"], "id": self.service.cfg["id"],
-                            "version": APP_VERSION})
+            accept_msg = {"t": "accept", "perms": self.perms, "monitors": monitors,
+                          "name": self.service.cfg["name"], "id": self.service.cfg["id"],
+                          "version": APP_VERSION}
+            if granted_token:
+                accept_msg["trust_token"] = granted_token
+            self.send_safe(accept_msg)
             self.active = True
             self.started_at = time.time()
             self.service.register(self)
