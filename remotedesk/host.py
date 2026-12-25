@@ -15,7 +15,7 @@ import zipfile
 import mss
 
 from . import APP_VERSION, winapi
-from .capture import ScreenEncoder
+from .capture import HAS_DXCAM, ScreenEncoder
 from .net import (DISCOVERY_PORT, ConnectionClosed, SecureConn, recv_msg, send_msg,
                   tune_socket)
 
@@ -367,7 +367,7 @@ class HostSession(threading.Thread):
             self.monitor_geom = monitors[0] if monitors else None
             accept_msg = {"t": "accept", "perms": self.perms, "monitors": monitors,
                           "name": self.service.cfg["name"], "id": self.service.cfg["id"],
-                          "version": APP_VERSION}
+                          "version": APP_VERSION, "native_cursor": bool(HAS_DXCAM)}
             if granted_token:
                 accept_msg["trust_token"] = granted_token
             self.send_safe(accept_msg)

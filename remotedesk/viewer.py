@@ -72,6 +72,7 @@ class ViewerSession:
         self.status_dialog = None
         self.remote_name = self.target
         self.remote_id = ""
+        self.native_cursor = False
         self.perms = {}
         self.monitors = []
         self.closed = False
@@ -155,6 +156,7 @@ class ViewerSession:
             self.monitors = m.get("monitors", [])
             self.remote_name = m.get("name") or self.remote_name
             self.remote_id = m.get("id", "")
+            self.native_cursor = bool(m.get("native_cursor", False))
             if m.get("trust_token"):
                 self.cfg.save_trust_token([self.target, self.remote_id], m["trust_token"])
                 self.app.ui(self.app.refresh_recent)
@@ -517,7 +519,7 @@ class ViewerWindow:
         self.fit = tk.BooleanVar(value=True)
         self.view_only = tk.BooleanVar(value=False)
         self.clip_sync = tk.BooleanVar(value=True)
-        self.show_cursor = tk.BooleanVar(value=True)
+        self.show_cursor = tk.BooleanVar(value=False)
         self.capture_sys_keys = tk.BooleanVar(value=True)
         self._view_only_flag = False
         self._capture_sys_keys_flag = True
@@ -543,6 +545,7 @@ class ViewerWindow:
         self.chat.hide()
         self.chat.system(f"Защищённый сеанс. Код безопасности: {session.conn.fingerprint}")
         self.on_perms()
+        self._update_canvas_cursor()
         self._render_loop()
         self._stats_loop()
         self.canvas.focus_set()
@@ -593,7 +596,7 @@ class ViewerWindow:
         view = tk.Menu(self.win, tearoff=0, bg=PANEL, fg=FG, activebackground=ACCENT,
                        selectcolor=FG)
         view.add_checkbutton(label="Масштабировать под окно", variable=self.fit, command=self._force_redraw)
-        view.add_checkbutton(label="Показывать удалённый курсор", variable=self.show_cursor,
+        view.add_checkbutton(label="Рисовать дополнительный курсор", variable=self.show_cursor,
                              command=self._force_redraw)
         view.add_checkbutton(label="Только просмотр (без управления)", variable=self.view_only,
                              command=self._sync_flags)
@@ -661,13 +664,12 @@ class ViewerWindow:
 
     def set_host_active(self, active):
         self.host_active = active
+        self._update_canvas_cursor()
         if active:
             self.mode_label.configure(text="📍 Режим указки (хост активен)", foreground="#00e676")
-            self.canvas.configure(cursor="crosshair")
             self._show_hud("🟢 Локальный пользователь двигает мышь.\nВключен режим указки — кликните, чтобы показать круг.")
         else:
             self.mode_label.configure(text="⚡ Полный контроль", foreground="#8ab4ff")
-            self.canvas.configure(cursor="arrow")
             self._hide_hud()
 
     def set_hover_protected(self, state):
@@ -706,6 +708,7 @@ class ViewerWindow:
             parts.append("буфер запрещён")
         self.perm_label.configure(text=("⚠ " + ", ".join(parts)) if parts else "🔒 Полный доступ")
         self.files_btn.state(["!disabled"] if p.get("files") else ["disabled"])
+        self._update_canvas_cursor()
 
     def toggle_fullscreen(self):
         self.fullscreen = not self.fullscreen
@@ -723,9 +726,22 @@ class ViewerWindow:
         hint.place(relx=0.5, y=10, anchor="n")
         self.win.after(2500, hint.destroy)
 
+    def _update_canvas_cursor(self):
+        if self.host_active:
+            cur = "crosshair"
+        elif self._can_control() and self.s.native_cursor:
+            cur = "none"
+        else:
+            cur = "arrow"
+        try:
+            self.canvas.configure(cursor=cur)
+        except tk.TclError:
+            pass
+
     def _sync_flags(self):
         self._view_only_flag = bool(self.view_only.get())
         self._capture_sys_keys_flag = bool(self.capture_sys_keys.get())
+        self._update_canvas_cursor()
 
     def _start_key_hook(self):
         try:
