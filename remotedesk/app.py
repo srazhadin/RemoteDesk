@@ -53,6 +53,11 @@ class App:
         self.root.after(300, self.scan_lan)
         self.root.after(2000, lambda: self.check_updates(silent=True))
         threading.Thread(target=self._resolve_internet_access, daemon=True).start()
+        if "--updated" in sys.argv:
+            self.statusbar.configure(
+                text=f"✓ Программа успешно обновлена до версии {APP_VERSION}",
+                foreground=GREEN,
+            )
 
     # ------------------------------------------------------------------ thread -> UI dispatcher
     def _set_icon(self):
@@ -91,7 +96,7 @@ class App:
     def _build(self):
         header = tk.Frame(self.root, bg=ACCENT, height=46)
         header.pack(fill="x")
-        tk.Label(header, text=f"  ◆ {APP_NAME}", bg=ACCENT, fg="white",
+        tk.Label(header, text=f"  ◆ {APP_NAME} v{APP_VERSION}", bg=ACCENT, fg="white",
                  font=("Segoe UI", 15, "bold")).pack(side="left", pady=6)
         hb = tk.Frame(header, bg=ACCENT)
         hb.pack(side="right", padx=8)

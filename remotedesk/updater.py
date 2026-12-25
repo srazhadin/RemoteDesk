@@ -178,29 +178,66 @@ def can_self_update() -> bool:
     return sys.platform == "win32" and bool(getattr(sys, "frozen", False))
 
 
+def cleanup_old_exe():
+    """Remove leftover .old / .new.exe files from a previous self-update."""
+    if not can_self_update():
+        return
+    exe = os.path.abspath(sys.executable)
+    for candidate in (exe + ".old", os.path.join(os.path.dirname(exe), "RemoteDesk.new.exe")):
+        try:
+            if os.path.exists(candidate):
+                os.remove(candidate)
+        except OSError:
+            pass
+
+
+def _ps_quote(s: str) -> str:
+    return "'" + s.replace("'", "''") + "'"
+
+
 def apply_windows_update(new_exe_path: str):
-    """Spawn a detached batch helper that replaces the running .exe and relaunches it."""
+    """Spawn a hidden PowerShell helper that waits for exit, replaces the exe, and relaunches it."""
     current_exe = os.path.abspath(sys.executable)
     new_exe = os.path.abspath(new_exe_path)
     pid = os.getpid()
-    bat_path = os.path.join(tempfile.gettempdir(), f"remotedesk_update_{pid}.bat")
+    ppid = os.getppid()
+    ps1_path = os.path.join(tempfile.gettempdir(), f"remotedesk_update_{pid}.ps1")
     script = (
-        "@echo off\r\n"
-        "chcp 65001 >nul\r\n"
-        "set \"TRIES=0\"\r\n"
-        ":waitloop\r\n"
-        "timeout /t 1 /nobreak >nul\r\n"
-        f"move /y \"{new_exe}\" \"{current_exe}\" >nul 2>nul\r\n"
-        "if not errorlevel 1 goto launched\r\n"
-        "set /a TRIES+=1\r\n"
-        "if %TRIES% LSS 20 goto waitloop\r\n"
-        "goto cleanup\r\n"
-        ":launched\r\n"
-        f"start \"\" \"{current_exe}\"\r\n"
-        ":cleanup\r\n"
-        "del /f /q \"%~f0\" >nul 2>nul\r\n"
+        f"$curExe = {_ps_quote(current_exe)}\r\n"
+        f"$newExe = {_ps_quote(new_exe)}\r\n"
+        f"$oldExe = {_ps_quote(current_exe + '.old')}\r\n"
+        f"foreach ($p in @({pid}, {ppid})) {{\r\n"
+        f"    if ($p -gt 0) {{ Wait-Process -Id $p -Timeout 8 -ErrorAction SilentlyContinue }}\r\n"
+        f"}}\r\n"
+        f"Start-Sleep -Milliseconds 400\r\n"
+        f"$ok = $false\r\n"
+        f"for ($i = 0; $i -lt 20; $i++) {{\r\n"
+        f"    try {{\r\n"
+        f"        if (Test-Path -LiteralPath $oldExe) {{ Remove-Item -LiteralPath $oldExe -Force -ErrorAction SilentlyContinue }}\r\n"
+        f"        if (Test-Path -LiteralPath $curExe) {{ Move-Item -LiteralPath $curExe -Destination $oldExe -Force }}\r\n"
+        f"        Copy-Item -LiteralPath $newExe -Destination $curExe -Force\r\n"
+        f"        if ((Test-Path -LiteralPath $curExe) -and ((Get-Item -LiteralPath $curExe).Length -eq (Get-Item -LiteralPath $newExe).Length)) {{\r\n"
+        f"            Remove-Item -LiteralPath $newExe -Force -ErrorAction SilentlyContinue\r\n"
+        f"            $ok = $true\r\n"
+        f"            break\r\n"
+        f"        }}\r\n"
+        f"    }} catch {{}}\r\n"
+        f"    Start-Sleep -Milliseconds 400\r\n"
+        f"}}\r\n"
+        f"if ($ok) {{\r\n"
+        f"    Start-Process -FilePath $curExe -ArgumentList '--updated'\r\n"
+        f"}}\r\n"
+        f"Remove-Item -LiteralPath $oldExe -Force -ErrorAction SilentlyContinue\r\n"
+        f"Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue\r\n"
     )
-    with open(bat_path, "w", encoding="utf-8") as f:
+    with open(ps1_path, "w", encoding="utf-8-sig") as f:
         f.write(script)
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
-    subprocess.Popen(["cmd.exe", "/c", bat_path], creationflags=flags, close_fds=True)
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    subprocess.Popen(
+        ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", ps1_path],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=flags,
+        close_fds=True,
+    )

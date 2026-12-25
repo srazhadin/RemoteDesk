@@ -4,9 +4,10 @@ import traceback
 
 
 def main():
-    from remotedesk import winapi
+    from remotedesk import updater, winapi
     winapi.set_dpi_aware()
     winapi.enable_high_res_timer()
+    updater.cleanup_old_exe()
     from remotedesk.app import App
     try:
         App().run()
