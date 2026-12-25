@@ -23,7 +23,7 @@ python make_icon.py
 if errorlevel 1 goto err
 
 echo === Building RemoteDesk.exe ===
-python -m PyInstaller --noconfirm --clean --onefile --windowed --name RemoteDesk --icon assets\icon.ico --add-data "assets\icon.ico;assets" --hidden-import dxcam --hidden-import cv2 --hidden-import comtypes --exclude-module matplotlib --exclude-module pandas --exclude-module scipy main.py
+python -m PyInstaller --noconfirm --clean --onefile --windowed --name RemoteDesk --icon assets\icon.ico --add-data "assets\icon.ico;assets" --hidden-import dxcam --hidden-import cv2 --hidden-import comtypes --hidden-import certifi --collect-data certifi --exclude-module matplotlib --exclude-module pandas --exclude-module scipy main.py
 if errorlevel 1 goto err
 
 echo === Building RemoteDeskRelay.exe ===

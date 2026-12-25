@@ -28,7 +28,7 @@ jobs:
       - name: Generate icon and build executables
         run: |
           python make_icon.py
-          python -m PyInstaller --noconfirm --clean --onefile --windowed --name RemoteDesk --icon assets\icon.ico --add-data "assets\icon.ico;assets" --hidden-import dxcam --hidden-import cv2 --hidden-import comtypes --exclude-module matplotlib --exclude-module pandas --exclude-module scipy main.py
+          python -m PyInstaller --noconfirm --clean --onefile --windowed --name RemoteDesk --icon assets\icon.ico --add-data "assets\icon.ico;assets" --hidden-import dxcam --hidden-import cv2 --hidden-import comtypes --hidden-import certifi --collect-data certifi --exclude-module matplotlib --exclude-module pandas --exclude-module scipy main.py
           python -m PyInstaller --noconfirm --clean --onefile --console --name RemoteDeskRelay --icon assets\icon.ico relay_server.py
 
       - name: Publish GitHub Release

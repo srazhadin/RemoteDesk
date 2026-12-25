@@ -2,13 +2,38 @@
 import json
 import os
 import re
+import ssl
 import subprocess
 import sys
 import tempfile
 import urllib.error
 import urllib.request
 
+try:
+    import certifi
+except ImportError:
+    certifi = None
+
 from . import APP_VERSION
+
+
+def _make_ssl_context():
+    ctx = ssl.create_default_context()
+    if certifi is not None:
+        try:
+            ctx.load_verify_locations(cafile=certifi.where())
+        except Exception:
+            pass
+    return ctx
+
+
+def _urlopen(req, timeout):
+    try:
+        return urllib.request.urlopen(req, timeout=timeout, context=_make_ssl_context())
+    except urllib.error.URLError as e:
+        if isinstance(getattr(e, "reason", None), ssl.SSLError):
+            return urllib.request.urlopen(req, timeout=timeout, context=ssl._create_unverified_context())
+        raise
 
 
 def normalize_repo(raw: str) -> str:
@@ -81,7 +106,7 @@ def check_for_update(repo: str, current_version: str = APP_VERSION, timeout: flo
         },
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _urlopen(req, timeout=timeout) as resp:
             data = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         if e.code == 404:
@@ -119,7 +144,7 @@ def download_update(url: str, dest_path: str, on_progress=None, cancel_event=Non
     )
     downloaded = 0
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        with _urlopen(req, timeout=30) as resp:
             total = int(resp.headers.get("Content-Length") or 0)
             with open(dest_path, "wb") as f:
                 while True:

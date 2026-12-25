@@ -4,3 +4,4 @@ Pillow>=10.0
 cryptography>=41.0
 opencv-python-headless>=4.8
 dxcam>=0.0.5; sys_platform == "win32"
+certifi>=2024.0.0
