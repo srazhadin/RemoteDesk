@@ -24,8 +24,11 @@ from .capture import decode_frame
 from .config import format_id
 from .net import (DIRECT_PORT, ConnectionClosed, SecureConn, discover_lan, is_id,
                   parse_address, relay_connect)
-from .ui_common import (ACCENT, BG, FG, MUTED, PANEL, ChatWindow, center, human_size)
+from .ui_common import (ACCENT, BG, FG, GREEN, MUTED, PANEL, ChatWindow, center, human_size)
 import socket
+
+def _remote_basename(remote_path):
+    return str(remote_path or "").rstrip("\\/").replace("\\", "/").rsplit("/", 1)[-1] or "file"
 
 KEYSYM_VK = {
     "Shift_R": 0xA1, "Control_R": 0xA3, "Alt_R": 0xA5, "Shift_L": 0xA0,
@@ -390,26 +393,44 @@ class ViewerSession:
         else:
             self.app.ui(lambda: self.file_manager and self.file_manager.on_message(m))
 
-    def download(self, remote_path, local_dir):
+    def download(self, remote_path, local_dir, is_dir=False):
         tid = secrets.token_hex(8)
-        name = os.path.basename(remote_path.rstrip("\\/")) or "file"
-        path = os.path.join(local_dir, name)
-        base, ext = os.path.splitext(path)
-        n = 1
-        while os.path.exists(path):
-            path = f"{base} ({n}){ext}"
-            n += 1
-        self.downloads[tid] = {"file": open(path, "wb"), "path": path, "size": 0, "done": 0}
+        name = _remote_basename(remote_path)
+        if is_dir and not name.lower().endswith(".zip"):
+            name += ".zip"
+        try:
+            os.makedirs(local_dir, exist_ok=True)
+            path = os.path.join(local_dir, name)
+            base, ext = os.path.splitext(path)
+            n = 1
+            while os.path.exists(path):
+                path = f"{base} ({n}){ext}"
+                n += 1
+            fh = open(path, "wb")
+        except OSError as e:
+            self.app.ui(lambda msg=f"Не удалось создать файл: {e}": self.file_manager and self.file_manager.error(msg))
+            return False
+        self.downloads[tid] = {"file": fh, "path": path, "size": 0, "done": 0, "last_ui": 0.0}
         self.send({"t": "get", "path": remote_path, "tid": tid})
+        return True
 
     def _download_chunk(self, payload):
         tid = payload[:16].rstrip(b"\0").decode()
         d = self.downloads.get(tid)
         if d:
-            d["file"].write(payload[16:])
+            try:
+                d["file"].write(payload[16:])
+            except OSError as e:
+                self.app.ui(lambda msg=f"Ошибка записи: {e}": self.file_manager and self.file_manager.error(msg))
+                return
             d["done"] += len(payload) - 16
-            self.app.ui(lambda: self.file_manager and self.file_manager.progress(
-                os.path.basename(d["path"]), d["done"], d["size"]))
+            now = time.time()
+            if now - d["last_ui"] >= 0.1 or (d["size"] and d["done"] >= d["size"]):
+                d["last_ui"] = now
+                fn = os.path.basename(d["path"])
+                done, size = d["done"], d["size"]
+                self.app.ui(lambda fn=fn, done=done, size=size:
+                            self.file_manager and self.file_manager.progress(fn, done, size))
 
     def upload(self, local_path, remote_dir):
         threading.Thread(target=self._upload, args=(local_path, remote_dir), daemon=True).start()
@@ -993,6 +1014,7 @@ class FileManager:
         self.win.protocol("WM_DELETE_WINDOW", self.destroy)
         self.local_path = app.cfg["download_dir"] if os.path.isdir(app.cfg["download_dir"]) else os.path.expanduser("~")
         self.remote_path = ""
+        self.remote_home = ""
         self.remote_entries = []
 
         body = ttk.Frame(self.win)
@@ -1012,7 +1034,7 @@ class FileManager:
         ttk.Button(mid, text="Новая папка (удал.)", command=self.remote_mkdir).pack(pady=(20, 4), fill="x")
         ttk.Button(mid, text="Удалить (удал.)", command=self.remote_delete).pack(pady=4, fill="x")
         self.r_tree = self._pane(body, 2, f"Удалённый: {session.remote_name}", self.r_var, self._remote_go,
-                                 self._remote_up, self._remote_open)
+                                 self._remote_up, self._remote_open, self._remote_go_home)
 
         bottom = ttk.Frame(self.win)
         bottom.pack(fill="x", padx=8, pady=(0, 8))
@@ -1029,7 +1051,7 @@ class FileManager:
         except tk.TclError:
             return False
 
-    def _pane(self, parent, col, title, var, go, up, open_fn):
+    def _pane(self, parent, col, title, var, go, up, open_fn, home_fn=None):
         ttk.Label(parent, text=title, style="TitleBg.TLabel").grid(row=0, column=col, sticky="w")
         frame = ttk.Frame(parent)
         frame.grid(row=1, column=col, sticky="nsew")
@@ -1038,6 +1060,8 @@ class FileManager:
         top = ttk.Frame(frame)
         top.grid(row=0, column=0, columnspan=2, sticky="ew", pady=4)
         ttk.Button(top, text="↑", width=3, command=up).pack(side="left")
+        if home_fn is not None:
+            ttk.Button(top, text="🏠", width=3, command=home_fn).pack(side="left", padx=(2, 0))
         e = ttk.Entry(top, textvariable=var)
         e.pack(side="left", fill="x", expand=True, padx=4)
         e.bind("<Return>", lambda _e: go(var.get()))
@@ -1059,10 +1083,18 @@ class FileManager:
     @staticmethod
     def _fill(tree, entries):
         tree.delete(*tree.get_children())
-        for e in sorted(entries, key=lambda x: (not x["dir"], x["name"].lower())):
+        names = {}
+        for idx, e in enumerate(sorted(entries, key=lambda x: (not x["dir"], x["name"].lower()))):
+            iid = f"item_{idx}"
+            names[iid] = e["name"]
             mt = time.strftime("%d.%m.%Y %H:%M", time.localtime(e["mtime"])) if e["mtime"] else ""
-            tree.insert("", "end", iid=e["name"], text=("📁 " if e["dir"] else "📄 ") + e["name"],
+            tree.insert("", "end", iid=iid, text=("📁 " if e["dir"] else "📄 ") + e["name"],
                         values=("" if e["dir"] else human_size(e["size"]), mt), tags=("d" if e["dir"] else "f",))
+        tree._entry_names = names
+
+    @staticmethod
+    def _entry_name(tree, iid):
+        return getattr(tree, "_entry_names", {}).get(iid, iid)
 
     # ---- local
     def _list_local(self):
@@ -1100,7 +1132,7 @@ class FileManager:
     def _local_open(self):
         sel = self.l_tree.selection()
         if sel and "d" in self.l_tree.item(sel[0], "tags"):
-            self._local_go(os.path.join(self.local_path, sel[0]))
+            self._local_go(os.path.join(self.local_path, self._entry_name(self.l_tree, sel[0])))
 
     # ---- remote
     def _remote_list(self, path):
@@ -1108,6 +1140,12 @@ class FileManager:
 
     def _remote_go(self, path):
         self._remote_list(path.strip())
+
+    def _remote_go_home(self):
+        if self.remote_home:
+            self._remote_list(self.remote_home)
+        else:
+            self._remote_list("")
 
     def _remote_up(self):
         p = self.remote_path.rstrip("\\/")
@@ -1130,12 +1168,14 @@ class FileManager:
     def _remote_open(self):
         sel = self.r_tree.selection()
         if sel and "d" in self.r_tree.item(sel[0], "tags"):
-            self._remote_list(self._remote_join(sel[0]))
+            self._remote_list(self._remote_join(self._entry_name(self.r_tree, sel[0])))
 
     def on_message(self, m):
         t = m.get("t")
         if t == "ls_result":
             self.remote_path = m.get("path", "")
+            if m.get("home"):
+                self.remote_home = m["home"]
             self.r_var.set(self.remote_path)
             self._fill(self.r_tree, m.get("entries", []))
         elif t == "fs_error":
@@ -1155,13 +1195,15 @@ class FileManager:
         sel = self.r_tree.selection()
         if not sel or not self.remote_path:
             return
-        if messagebox.askyesno("Удаление", f"Удалить на удалённом ПК: {', '.join(sel)}?", parent=self.win):
-            for name in sel:
+        names = [self._entry_name(self.r_tree, iid) for iid in sel]
+        if messagebox.askyesno("Удаление", f"Удалить на удалённом ПК: {', '.join(names)}?", parent=self.win):
+            for name in names:
                 self.s.send({"t": "delete", "path": self._remote_join(name)})
 
     # ---- transfers
     def upload(self):
-        sel = [n for n in self.l_tree.selection() if "f" in self.l_tree.item(n, "tags")]
+        sel = [self._entry_name(self.l_tree, n) for n in self.l_tree.selection()
+               if "f" in self.l_tree.item(n, "tags")]
         if not sel:
             files = filedialog.askopenfilenames(parent=self.win, title="Выберите файлы для отправки")
             sel = list(files)
@@ -1172,29 +1214,34 @@ class FileManager:
         target = self.remote_path or None
         for p in sel:
             self.s.upload(p, target)
-        self.status.configure(text=f"Отправка {len(sel)} файл(ов)...")
+        self.status.configure(text=f"Отправка {len(sel)} файл(ов)...", foreground=MUTED)
 
     def download(self):
-        sel = [n for n in self.r_tree.selection() if "f" in self.r_tree.item(n, "tags")]
+        sel = self.r_tree.selection()
         if not sel:
-            self.error("Выберите файлы в правой панели")
+            self.error("Выберите файлы или папки в правой панели")
             return
-        for n in sel:
-            self.s.download(self._remote_join(n), self.local_path)
-        self.status.configure(text=f"Скачивание {len(sel)} файл(ов)...")
+        started = 0
+        for iid in sel:
+            name = self._entry_name(self.r_tree, iid)
+            is_dir = "d" in self.r_tree.item(iid, "tags")
+            if self.s.download(self._remote_join(name), self.local_path, is_dir=is_dir):
+                started += 1
+        if started:
+            self.status.configure(text=f"Скачивание ({started})...", foreground=MUTED)
 
     def progress(self, name, done, total):
         if not self.alive():
             return
         pct = (done / total * 100) if total else 0
         self.pb["value"] = pct
-        self.status.configure(text=f"{name}: {human_size(done)} / {human_size(total)}")
+        self.status.configure(text=f"{name}: {human_size(done)} / {human_size(total)}", foreground=MUTED)
 
     def transfer_done(self, path, downloaded):
         if not self.alive():
             return
         self.pb["value"] = 100
-        self.status.configure(text=("Скачано: " if downloaded else "Отправлено: ") + path)
+        self.status.configure(text=("✓ Скачано: " if downloaded else "✓ Отправлено: ") + path, foreground=GREEN)
         if downloaded:
             self._list_local()
         else:
@@ -1202,7 +1249,7 @@ class FileManager:
 
     def error(self, msg):
         if self.alive():
-            self.status.configure(text="Ошибка: " + msg)
+            self.status.configure(text="Ошибка: " + msg, foreground=ACCENT)
 
     def destroy(self):
         try:

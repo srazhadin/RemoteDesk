@@ -7,8 +7,10 @@ import select
 import socket
 import string
 import sys
+import tempfile
 import threading
 import time
+import zipfile
 
 import mss
 
@@ -666,11 +668,28 @@ class HostSession(threading.Thread):
         threading.Thread(target=self._send_file, args=(m["path"], m["tid"]), daemon=True).start()
 
     def _send_file(self, path, tid):
+        tmp_zip = None
         try:
-            size = os.path.getsize(path)
-            self.send_safe({"t": "file_begin", "tid": tid, "size": size, "name": os.path.basename(path)})
+            src_path = path
+            send_name = os.path.basename(path.rstrip("\\/")) or "file"
+            if os.path.isdir(path):
+                fd, tmp_zip = tempfile.mkstemp(suffix=".zip")
+                os.close(fd)
+                send_name = send_name + ".zip"
+                with zipfile.ZipFile(tmp_zip, "w", zipfile.ZIP_DEFLATED) as zf:
+                    for root, _dirs, files in os.walk(path):
+                        for fn in files:
+                            full = os.path.join(root, fn)
+                            rel = os.path.relpath(full, os.path.dirname(path.rstrip("\\/")) or path)
+                            try:
+                                zf.write(full, rel)
+                            except OSError:
+                                pass
+                src_path = tmp_zip
+            size = os.path.getsize(src_path)
+            self.send_safe({"t": "file_begin", "tid": tid, "size": size, "name": send_name})
             tid_b = tid.encode().ljust(16, b"\0")[:16]
-            with open(path, "rb") as f:
+            with open(src_path, "rb") as f:
                 while not self._stop.is_set():
                     chunk = f.read(FILE_CHUNK)
                     if not chunk:
@@ -679,6 +698,12 @@ class HostSession(threading.Thread):
             self.send_safe({"t": "file_end", "tid": tid})
         except Exception as e:
             self.send_safe({"t": "file_error", "tid": tid, "msg": str(e)})
+        finally:
+            if tmp_zip and os.path.exists(tmp_zip):
+                try:
+                    os.remove(tmp_zip)
+                except OSError:
+                    pass
 
     def _fs_put_begin(self, m):
         tid = m["tid"]
