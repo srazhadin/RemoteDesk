@@ -1,0 +1,9 @@
+__pycache__/
+*.py[cod]
+build/
+dist/
+*.spec
+*.log
+*.old.exe
+relay_ids.json
+.tmp_cwd

@@ -1,0 +1,181 @@
+"""GitHub Releases auto-updater: version check, download with progress, and Windows self-replace."""
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import urllib.error
+import urllib.request
+
+from . import APP_VERSION
+
+
+def normalize_repo(raw: str) -> str:
+    """Normalize 'owner/repo' or GitHub URL into 'owner/repo', or '' if invalid."""
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    s = re.sub(r"^https?://(www\.)?github\.com/", "", s, flags=re.IGNORECASE)
+    s = re.sub(r"^github\.com/", "", s, flags=re.IGNORECASE)
+    s = s.strip("/")
+    if s.endswith(".git"):
+        s = s[:-4]
+    parts = [p for p in s.split("/") if p]
+    if len(parts) >= 2 and re.match(r"^[A-Za-z0-9_.-]+$", parts[0]) and re.match(r"^[A-Za-z0-9_.-]+$", parts[1]):
+        return f"{parts[0]}/{parts[1]}"
+    return ""
+
+
+def parse_version(v: str) -> tuple:
+    """Extract numeric version tuple from tag/version string like 'v1.2.3-beta' -> (1, 2, 3)."""
+    s = (v or "").strip().lstrip("vV")
+    nums = re.findall(r"\d+", s.split("-")[0].split("+")[0])
+    return tuple(int(n) for n in nums) if nums else (0,)
+
+
+def is_newer(remote_ver: str, current_ver: str) -> bool:
+    rv = list(parse_version(remote_ver))
+    cv = list(parse_version(current_ver))
+    ln = max(len(rv), len(cv))
+    rv.extend([0] * (ln - len(rv)))
+    cv.extend([0] * (ln - len(cv)))
+    return tuple(rv) > tuple(cv)
+
+
+def _pick_asset(assets):
+    if not assets:
+        return None
+    if sys.platform == "win32":
+        exes = [a for a in assets if str(a.get("name", "")).lower().endswith(".exe")]
+        for a in exes:
+            name = a["name"].lower()
+            if "remotedesk" in name and "relay" not in name:
+                return a
+        for a in exes:
+            if "relay" not in a["name"].lower():
+                return a
+    elif sys.platform == "darwin":
+        for ext in (".dmg", ".zip"):
+            for a in assets:
+                if str(a.get("name", "")).lower().endswith(ext):
+                    return a
+    return None
+
+
+def check_for_update(repo: str, current_version: str = APP_VERSION, timeout: float = 8.0):
+    """Query GitHub Releases API for the latest release.
+
+    Returns dict with release info if a newer version exists, or None if up to date.
+    Raises RuntimeError with a Russian message on network/API errors.
+    """
+    repo = normalize_repo(repo)
+    if not repo:
+        raise RuntimeError("Неверный формат репозитория (нужно: owner/repo)")
+    url = f"https://api.github.com/repos/{repo}/releases/latest"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": f"RemoteDesk-Updater/{current_version}",
+            "Accept": "application/vnd.github+json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            raise RuntimeError(f"Релизы не найдены для «{repo}».\nУбедитесь, что репозиторий публичный и в нём создан Release.")
+        if e.code == 403:
+            raise RuntimeError("Превышен лимит запросов GitHub API. Попробуйте позже.")
+        raise RuntimeError(f"Ошибка GitHub API: HTTP {e.code}")
+    except urllib.error.URLError as e:
+        raise RuntimeError(f"Нет связи с GitHub: {e.reason}")
+    except Exception as e:
+        raise RuntimeError(f"Ошибка проверки обновлений: {e}")
+
+    tag = str(data.get("tag_name") or "").strip()
+    if not tag or not is_newer(tag, current_version):
+        return None
+
+    asset = _pick_asset(data.get("assets") or [])
+    clean_ver = tag.lstrip("vV")
+    return {
+        "version": clean_ver,
+        "tag": tag,
+        "notes": (data.get("body") or "").strip() or "Описание изменений не указано.",
+        "download_url": asset.get("browser_download_url", "") if asset else "",
+        "asset_name": asset.get("name", "") if asset else "",
+        "asset_size": int(asset.get("size", 0)) if asset else 0,
+        "html_url": data.get("html_url") or f"https://github.com/{repo}/releases/latest",
+    }
+
+
+def download_update(url: str, dest_path: str, on_progress=None, cancel_event=None) -> str:
+    """Download release asset to dest_path with progress callback and basic validation."""
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": f"RemoteDesk-Updater/{APP_VERSION}"},
+    )
+    downloaded = 0
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            total = int(resp.headers.get("Content-Length") or 0)
+            with open(dest_path, "wb") as f:
+                while True:
+                    if cancel_event and cancel_event.is_set():
+                        raise RuntimeError("Загрузка отменена")
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    downloaded += len(chunk)
+                    if on_progress:
+                        on_progress(downloaded, total)
+        if sys.platform == "win32":
+            size = os.path.getsize(dest_path)
+            with open(dest_path, "rb") as f:
+                magic = f.read(2)
+            if size < 100_000 or magic != b"MZ":
+                raise RuntimeError("Скачанный файл повреждён или не является .exe")
+        return dest_path
+    except Exception:
+        try:
+            if os.path.exists(dest_path):
+                os.remove(dest_path)
+        except OSError:
+            pass
+        raise
+
+
+def can_self_update() -> bool:
+    """True when running as a compiled Windows .exe."""
+    return sys.platform == "win32" and bool(getattr(sys, "frozen", False))
+
+
+def apply_windows_update(new_exe_path: str):
+    """Spawn a detached batch helper that replaces the running .exe and relaunches it."""
+    current_exe = os.path.abspath(sys.executable)
+    new_exe = os.path.abspath(new_exe_path)
+    pid = os.getpid()
+    bat_path = os.path.join(tempfile.gettempdir(), f"remotedesk_update_{pid}.bat")
+    script = (
+        "@echo off\r\n"
+        "chcp 65001 >nul\r\n"
+        "set \"TRIES=0\"\r\n"
+        ":waitloop\r\n"
+        "timeout /t 1 /nobreak >nul\r\n"
+        f"move /y \"{new_exe}\" \"{current_exe}\" >nul 2>nul\r\n"
+        "if not errorlevel 1 goto launched\r\n"
+        "set /a TRIES+=1\r\n"
+        "if %TRIES% LSS 20 goto waitloop\r\n"
+        "goto cleanup\r\n"
+        ":launched\r\n"
+        f"start \"\" \"{current_exe}\"\r\n"
+        ":cleanup\r\n"
+        "del /f /q \"%~f0\" >nul 2>nul\r\n"
+    )
+    with open(bat_path, "w", encoding="utf-8") as f:
+        f.write(script)
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+    subprocess.Popen(["cmd.exe", "/c", bat_path], creationflags=flags, close_fds=True)

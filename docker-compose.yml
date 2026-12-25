@@ -1,0 +1,17 @@
+version: '3.8'
+
+services:
+  remotedesk-relay:
+    build: .
+    container_name: remotedesk-relay
+    restart: unless-stopped
+    ports:
+      - "7071:7071"
+    volumes:
+      - relay-data:/data
+    environment:
+      - PYTHONUNBUFFERED=1
+      - RELAY_DATA_DIR=/data
+
+volumes:
+  relay-data:
