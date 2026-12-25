@@ -387,7 +387,7 @@ class HostSession(threading.Thread):
                     enc.force_full = True
                     self._force_full = False
                 with self._cond:
-                    while self._inflight >= 3 and not self._stop.is_set():
+                    while self._inflight >= 5 and not self._stop.is_set():
                         if not self._cond.wait(1.0):
                             self._inflight = max(0, self._inflight - 1)
                 if self._stop.is_set():
@@ -402,16 +402,17 @@ class HostSession(threading.Thread):
                     enc = ScreenEncoder()
                     continue
                 if frame is None:
-                    self._stop.wait(min(0.012, 1.0 / enc.fps))
+                    self._stop.wait(0.002 if enc.using_dxcam else min(0.012, 1.0 / enc.fps))
                     continue
                 with self._cond:
                     self._inflight += 1
                 self.conn.send(b"F", frame)
                 seq = (seq + 1) & 0xFFFFFFFF
-                spent = time.perf_counter() - t0
-                delay = 1.0 / enc.fps - spent
-                if delay > 0:
-                    self._stop.wait(delay)
+                if not enc.using_dxcam:
+                    spent = time.perf_counter() - t0
+                    delay = 1.0 / enc.fps - spent
+                    if delay > 0:
+                        self._stop.wait(delay)
         except Exception:
             self.close()
         finally:
@@ -535,7 +536,7 @@ class HostSession(threading.Thread):
                 if not getattr(self.app, "_protected_focused", False):
                     vk = int(m.get("vk", 0))
                     down = bool(m.get("down"))
-                    winapi.key(vk, down)
+                    winapi.key(vk, down, scan=m.get("scan"), extended=m.get("ext"))
                     (self._pressed.add if down else self._pressed.discard)(vk)
         elif t == "release_all":
             self._release_all()

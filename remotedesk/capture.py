@@ -1,9 +1,10 @@
-"""High-performance screen capture with parallel tile compression and up to 60 FPS."""
+"""High-performance screen capture: DXGI Desktop Duplication (up to 144 FPS) + parallel OpenCV JPEG."""
 from concurrent.futures import ThreadPoolExecutor
 import io
 import math
 import os
 import struct
+import sys
 
 import mss
 import numpy as np
@@ -11,31 +12,78 @@ from PIL import Image
 
 from . import winapi
 
+try:
+    import cv2
+    HAS_CV2 = True
+except ImportError:
+    HAS_CV2 = False
+
+HAS_DXCAM = False
+if sys.platform == "win32":
+    try:
+        import dxcam
+        HAS_DXCAM = True
+    except ImportError:
+        HAS_DXCAM = False
+
 TILE = 64
 FRAME_HDR = struct.Struct(">IHHffH")
 TILE_HDR = struct.Struct(">HHHHI")
 
 QUALITY_PRESETS = {
     # name: (jpeg quality, scale, max fps)
-    "best": (85, 1.0, 45),
-    "balanced": (72, 1.0, 60),
-    "speed": (58, 0.85, 60),
-    "ultra": (45, 0.70, 60),
+    "best": (86, 1.0, 60),
+    "balanced": (72, 1.0, 120),
+    "speed": (62, 1.0, 144),
+    "ultra": (50, 0.85, 144),
 }
 
 
 class ScreenEncoder:
-    """Must be created and used from a single thread (mss requirement)."""
+    """Captures monitor frames with DXGI (144 FPS) or mss fallback and encodes changed tiles in parallel."""
 
     def __init__(self):
         self.sct = mss.mss()
         self.monitor_index = 1
         self.quality, self.scale, self.fps = QUALITY_PRESETS["balanced"]
-        self.prev_u32 = None
+        self.prev_bgr = None
         self.prev_cursor = (-1.0, -1.0)
         self.prev_geom = None
         self.force_full = True
+        self.cam = None
         self.pool = ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 2))
+        self._start_dxcam()
+
+    @property
+    def using_dxcam(self):
+        return self.cam is not None
+
+    def _start_dxcam(self):
+        if not HAS_DXCAM:
+            return
+        idx = max(0, self.monitor_index - 1)
+        try:
+            if self.cam is not None and getattr(self.cam, "output_idx", idx) == idx:
+                self.cam.stop()
+                self.cam.start(target_fps=self.fps, video_mode=True)
+                return
+            self._stop_dxcam()
+            cam = dxcam.create(output_idx=idx, output_color="BGR")
+            if cam is not None:
+                if getattr(cam, "is_capturing", False):
+                    cam.stop()
+                cam.start(target_fps=self.fps, video_mode=True)
+                self.cam = cam
+        except Exception:
+            self.cam = None
+
+    def _stop_dxcam(self):
+        if self.cam is not None:
+            try:
+                self.cam.stop()
+            except Exception:
+                pass
+            self.cam = None
 
     def monitors(self):
         out = []
@@ -47,37 +95,56 @@ class ScreenEncoder:
     def set_monitor(self, index):
         if 1 <= index < len(self.sct.monitors):
             self.monitor_index = index
-            self.prev_u32 = None
+            self.prev_bgr = None
             self.force_full = True
+            self._start_dxcam()
 
     def set_quality(self, preset):
         if preset in QUALITY_PRESETS:
             self.quality, self.scale, self.fps = QUALITY_PRESETS[preset]
-            self.prev_u32 = None
+            self.prev_bgr = None
             self.force_full = True
+            self._start_dxcam()
 
     def current_monitor(self):
         if self.monitor_index >= len(self.sct.monitors):
             self.monitor_index = 1
         return self.sct.monitors[self.monitor_index]
 
-    def _encode(self, img, box):
+    def _encode_cv(self, bgr, box):
+        x0, y0, x1, y1 = box
+        crop = bgr[y0:y1, x0:x1]
+        ok, buf = cv2.imencode(".jpg", crop, [int(cv2.IMWRITE_JPEG_QUALITY), self.quality])
+        return buf.tobytes() if ok else b""
+
+    def _encode_pil(self, img, box):
         buf = io.BytesIO()
-        cropped = img.crop(box)
-        cropped.save(buf, "JPEG", quality=self.quality, optimize=False, subsampling=2)
+        img.crop(box).save(buf, "JPEG", quality=self.quality, optimize=False, subsampling=2)
         return buf.getvalue()
 
     def grab(self, seq):
         """Returns frame bytes, or None when nothing changed."""
         mon = self.current_monitor()
-        shot = self.sct.grab(mon)
-        raw_w, raw_h = shot.size
+        bgr = None
+        if self.cam is not None:
+            try:
+                bgr = self.cam.get_latest_frame()
+            except Exception:
+                self._stop_dxcam()
+                bgr = None
+            if bgr is None:
+                return None
+        else:
+            shot = self.sct.grab(mon)
+            bgr = np.frombuffer(shot.bgra, dtype=np.uint8).reshape(shot.height, shot.width, 4)[:, :, :3]
+
+        raw_h, raw_w = bgr.shape[:2]
 
         # Detect resolution change on host dynamically
-        cur_geom = (mon["width"], mon["height"])
+        cur_geom = (raw_w, raw_h)
         if cur_geom != self.prev_geom:
             self.prev_geom = cur_geom
-            self.prev_u32 = None
+            self.prev_bgr = None
             self.force_full = True
 
         if self.scale != 1.0:
@@ -87,18 +154,19 @@ class ScreenEncoder:
             fw, fh = raw_w, raw_h
 
         cx, cy = winapi.cursor_pos()
-        ncx = (cx - mon["left"]) / mon["width"]
-        ncy = (cy - mon["top"]) / mon["height"]
+        ncx = (cx - mon["left"]) / max(1, mon["width"])
+        ncy = (cy - mon["top"]) / max(1, mon["height"])
         if not (0 <= ncx <= 1 and 0 <= ncy <= 1):
             ncx = ncy = -1.0
 
-        raw_u32 = np.frombuffer(shot.bgra, dtype=np.uint32).reshape(raw_h, raw_w)
         rects = []
-        if self.force_full or self.prev_u32 is None or self.prev_u32.shape != raw_u32.shape:
+        if self.force_full or self.prev_bgr is None or self.prev_bgr.shape != bgr.shape:
             rects = [(0, 0, fw, fh)]
             self.force_full = False
         else:
-            diff_small = raw_u32[::2, ::2] != self.prev_u32[::2, ::2]
+            a = bgr[::2, ::2]
+            b = self.prev_bgr[::2, ::2]
+            diff_small = (a[:, :, 0] != b[:, :, 0]) | (a[:, :, 1] != b[:, :, 1]) | (a[:, :, 2] != b[:, :, 2])
             if not diff_small.any():
                 if (ncx, ncy) == self.prev_cursor:
                     return None
@@ -137,12 +205,17 @@ class ScreenEncoder:
                 if len(rects) > 16 or not rects:
                     rects = [(0, 0, fw, fh)]
 
-        self.prev_u32 = raw_u32.copy()
+        self.prev_bgr = bgr.copy()
         self.prev_cursor = (ncx, ncy)
 
-        img = Image.frombuffer("RGB", shot.size, shot.bgra, "raw", "BGRX", 0, 1)
         if self.scale != 1.0:
-            img = img.resize((fw, fh), Image.BILINEAR)
+            if HAS_CV2:
+                out_bgr = cv2.resize(bgr, (fw, fh), interpolation=cv2.INTER_LINEAR)
+            else:
+                rgb = Image.fromarray(bgr[:, :, ::-1])
+                out_bgr = np.asarray(rgb.resize((fw, fh), Image.BILINEAR))[:, :, ::-1]
+        else:
+            out_bgr = bgr
 
         if rects == [(0, 0, fw, fh)] and fh >= 256:
             step = fh // 4
@@ -151,21 +224,26 @@ class ScreenEncoder:
 
         parts = [FRAME_HDR.pack(seq, fw, fh, ncx, ncy, len(rects))]
 
-        if len(rects) > 1:
-            # Parallel JPEG compression across multiple CPU cores
-            encoded_data = list(self.pool.map(lambda r: (r, self._encode(img, r)), rects))
-            for (x0, y0, x1, y1), data in encoded_data:
-                parts.append(TILE_HDR.pack(x0, y0, x1 - x0, y1 - y0, len(data)))
-                parts.append(data)
+        if HAS_CV2:
+            if len(rects) > 1:
+                encoded_data = list(self.pool.map(lambda r: (r, self._encode_cv(out_bgr, r)), rects))
+            else:
+                encoded_data = [(r, self._encode_cv(out_bgr, r)) for r in rects]
         else:
-            for (x0, y0, x1, y1) in rects:
-                data = self._encode(img, (x0, y0, x1, y1))
-                parts.append(TILE_HDR.pack(x0, y0, x1 - x0, y1 - y0, len(data)))
-                parts.append(data)
+            img = Image.fromarray(out_bgr[:, :, ::-1])
+            if len(rects) > 1:
+                encoded_data = list(self.pool.map(lambda r: (r, self._encode_pil(img, r)), rects))
+            else:
+                encoded_data = [(r, self._encode_pil(img, r)) for r in rects]
+
+        for (x0, y0, x1, y1), data in encoded_data:
+            parts.append(TILE_HDR.pack(x0, y0, x1 - x0, y1 - y0, len(data)))
+            parts.append(data)
 
         return b"".join(parts)
 
     def close(self):
+        self._stop_dxcam()
         try:
             self.pool.shutdown(wait=False)
             self.sct.close()

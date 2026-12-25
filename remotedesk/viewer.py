@@ -1,4 +1,5 @@
 """Viewer side: connects to a remote host, shows its screen and forwards input."""
+from concurrent.futures import ThreadPoolExecutor
 import io
 import json
 import os
@@ -11,6 +12,14 @@ from tkinter import filedialog, messagebox, ttk
 
 from PIL import Image, ImageTk
 
+try:
+    import cv2
+    import numpy as np
+    HAS_CV2 = True
+except ImportError:
+    HAS_CV2 = False
+
+from . import winapi
 from .capture import decode_frame
 from .config import format_id
 from .net import (DIRECT_PORT, ConnectionClosed, SecureConn, discover_lan, is_id,
@@ -39,10 +48,10 @@ KEYSYM_VK = {
     **{chr(c): c - 32 for c in range(ord("a"), ord("z") + 1)},
 }
 QUALITY_NAMES = {
-    "ultra": "Ультра (60 FPS, мин. пинг)",
-    "speed": "Скорость (60 FPS)",
-    "balanced": "Баланс (60 FPS)",
-    "best": "Лучшее качество (45 FPS)",
+    "ultra": "Ультра (144 FPS, мин. пинг)",
+    "speed": "Скорость (144 FPS, 1080p)",
+    "balanced": "Баланс (120 FPS)",
+    "best": "Лучшее качество (60 FPS)",
 }
 
 
@@ -64,7 +73,9 @@ class ViewerSession:
         self.closed = False
         self.cancelled = False
         self.image = None
+        self.cv_frame = None
         self.img_lock = threading.Lock()
+        self._dec_pool = ThreadPoolExecutor(max_workers=4)
         self.img_dirty = False
         self.cursor_dirty = False
         self.target_size = None
@@ -200,6 +211,10 @@ class ViewerSession:
             self.conn.close()
         if self in self.app.viewer_sessions:
             self.app.viewer_sessions.remove(self)
+        try:
+            self._dec_pool.shutdown(wait=False)
+        except Exception:
+            pass
 
     def send(self, obj):
         if self.closed or not self.conn:
@@ -227,34 +242,70 @@ class ViewerSession:
                 self._handle(json.loads(payload.decode("utf-8")))
         raise ConnectionClosed("Сеанс завершён")
 
+    def _decode_cv_tile(self, item):
+        x, y, w, h, data = item
+        arr = np.frombuffer(data, dtype=np.uint8)
+        bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if bgr is None:
+            return None
+        return x, y, bgr[:, :, ::-1]
+
     def _apply_frame(self, payload):
         seq, fw, fh, cx, cy, tiles = decode_frame(payload)
-        with self.img_lock:
-            if self.image is None or self.image.size != (fw, fh):
-                self.image = Image.new("RGB", (fw, fh), (0, 0, 0))
-                self.scaled_image = None
-                self.scaled_size = None
-            for (x, y, w, h, data) in tiles:
-                try:
-                    tile = Image.open(io.BytesIO(data))
-                    tile.load()
-                    self.image.paste(tile, (x, y))
-                except Exception:
-                    pass
-        self.send({"t": "ack", "seq": seq})
-        if tiles:
+        if HAS_CV2 and tiles:
+            decoded = list(self._dec_pool.map(self._decode_cv_tile, tiles)) if len(tiles) > 1 else [self._decode_cv_tile(tiles[0])]
+            with self.img_lock:
+                if self.cv_frame is None or self.cv_frame.shape[:2] != (fh, fw):
+                    self.cv_frame = np.zeros((fh, fw, 3), dtype=np.uint8)
+                    self.scaled_image = None
+                    self.scaled_size = None
+                for item in decoded:
+                    if item is not None:
+                        tx, ty, rgb = item
+                        th, tw = rgb.shape[:2]
+                        self.cv_frame[ty:ty + th, tx:tx + tw] = rgb
+            self.send({"t": "ack", "seq": seq})
             ts = self.target_size
             if ts and ts != (fw, fh):
-                scaled = self.image.resize(ts, Image.BILINEAR)
+                resized = cv2.resize(self.cv_frame, ts, interpolation=cv2.INTER_LINEAR)
+                scaled_pil = Image.fromarray(resized)
                 with self.img_lock:
-                    self.scaled_image = scaled
+                    self.scaled_image = scaled_pil
                     self.scaled_size = ts
                     self.img_dirty = True
             else:
+                pil_full = Image.fromarray(self.cv_frame.copy())
                 with self.img_lock:
+                    self.scaled_image = pil_full
+                    self.scaled_size = (fw, fh)
+                    self.img_dirty = True
+        else:
+            with self.img_lock:
+                if self.image is None or self.image.size != (fw, fh):
+                    self.image = Image.new("RGB", (fw, fh), (0, 0, 0))
                     self.scaled_image = None
                     self.scaled_size = None
-                    self.img_dirty = True
+                for (x, y, w, h, data) in tiles:
+                    try:
+                        tile = Image.open(io.BytesIO(data))
+                        tile.load()
+                        self.image.paste(tile, (x, y))
+                    except Exception:
+                        pass
+            self.send({"t": "ack", "seq": seq})
+            if tiles:
+                ts = self.target_size
+                if ts and ts != (fw, fh):
+                    scaled = self.image.resize(ts, Image.BILINEAR)
+                    with self.img_lock:
+                        self.scaled_image = scaled
+                        self.scaled_size = ts
+                        self.img_dirty = True
+                else:
+                    with self.img_lock:
+                        self.scaled_image = None
+                        self.scaled_size = None
+                        self.img_dirty = True
         if (cx, cy) != self.cursor:
             with self.img_lock:
                 self.cursor = (cx, cy)
@@ -427,6 +478,11 @@ class ViewerWindow:
         self.view_only = tk.BooleanVar(value=False)
         self.clip_sync = tk.BooleanVar(value=True)
         self.show_cursor = tk.BooleanVar(value=True)
+        self.capture_sys_keys = tk.BooleanVar(value=True)
+        self._view_only_flag = False
+        self._capture_sys_keys_flag = True
+        self._win_hwnd = None
+        self.key_hook = None
         self.fullscreen = False
         self.host_active = False
         self.hover_protected = False
@@ -451,6 +507,8 @@ class ViewerWindow:
         self._stats_loop()
         self.canvas.focus_set()
         self.win.after(100, self.canvas.focus_force)
+        if winapi.IS_WIN:
+            self.win.after(50, self._start_key_hook)
 
     # ------------------------------------------------------------------ layout
     def _build(self):
@@ -497,7 +555,10 @@ class ViewerWindow:
         view.add_checkbutton(label="Масштабировать под окно", variable=self.fit, command=self._force_redraw)
         view.add_checkbutton(label="Показывать удалённый курсор", variable=self.show_cursor,
                              command=self._force_redraw)
-        view.add_checkbutton(label="Только просмотр (без управления)", variable=self.view_only)
+        view.add_checkbutton(label="Только просмотр (без управления)", variable=self.view_only,
+                             command=self._sync_flags)
+        view.add_checkbutton(label="Перехватывать системные клавиши (Win, Alt+Tab)",
+                             variable=self.capture_sys_keys, command=self._sync_flags)
         view.add_checkbutton(label="Синхронизация буфера обмена", variable=self.clip_sync)
         view.add_separator()
         view.add_command(label="Полный экран (F11)", command=self.toggle_fullscreen)
@@ -622,9 +683,37 @@ class ViewerWindow:
         hint.place(relx=0.5, y=10, anchor="n")
         self.win.after(2500, hint.destroy)
 
+    def _sync_flags(self):
+        self._view_only_flag = bool(self.view_only.get())
+        self._capture_sys_keys_flag = bool(self.capture_sys_keys.get())
+
+    def _start_key_hook(self):
+        try:
+            self._win_hwnd = winapi.user32.GetParent(self.win.winfo_id()) or self.win.winfo_id()
+            self.key_hook = winapi.GlobalKeyHook(
+                lambda: self._win_hwnd,
+                lambda: self.s.perms.get("control") and not self._view_only_flag and not self.ended and self._capture_sys_keys_flag,
+                self._on_hook_key,
+            )
+            self.key_hook.start()
+        except Exception:
+            self.key_hook = None
+
+    def _on_hook_key(self, vk, scan, ext, down):
+        if down:
+            self.pressed.add(vk)
+        else:
+            self.pressed.discard(vk)
+        self.s.send({"t": "key", "vk": vk, "scan": scan, "ext": ext, "down": down})
+
     def screenshot(self):
         with self.s.img_lock:
-            img = self.s.image.copy() if self.s.image else None
+            if self.s.cv_frame is not None:
+                img = Image.fromarray(self.s.cv_frame)
+            elif self.s.image is not None:
+                img = self.s.image.copy()
+            else:
+                img = None
         if img is None:
             return
         path = filedialog.asksaveasfilename(parent=self.win, defaultextension=".png",
@@ -656,7 +745,7 @@ class ViewerWindow:
                 self._render_cursor_only()
         except tk.TclError:
             return
-        self.win.after(8, self._render_loop)
+        self.win.after(4, self._render_loop)
 
     def _render_cursor_only(self):
         self.s.cursor_dirty = False
@@ -672,23 +761,28 @@ class ViewerWindow:
     def _render(self):
         cw, ch = max(1, self.canvas.winfo_width()), max(1, self.canvas.winfo_height())
         with self.s.img_lock:
-            if self.s.image is None:
+            if self.s.cv_frame is not None:
+                fh, fw = self.s.cv_frame.shape[:2]
+                img = None
+            elif self.s.image is not None:
+                img = self.s.image
+                fw, fh = img.size
+            else:
                 return
             self.s.img_dirty = False
-            img = self.s.image
-            fw, fh = img.size
             if self.fit.get() and self.zoom_level == 1.0:
                 scale = min(cw / fw, ch / fh)
             else:
                 scale = (min(cw / fw, ch / fh) * self.zoom_level) if self.zoom_level > 1.0 else 1.0
             dw, dh = max(1, int(fw * scale)), max(1, int(fh * scale))
             self.s.target_size = (dw, dh)
-            if (dw, dh) == (fw, fh):
-                shown = img.copy()
-            elif self.s.scaled_image is not None and self.s.scaled_size == (dw, dh):
+            if self.s.scaled_image is not None and self.s.scaled_size == (dw, dh):
                 shown = self.s.scaled_image
+            elif img is not None:
+                shown = img.copy() if (dw, dh) == (fw, fh) else img.resize((dw, dh), Image.BILINEAR)
             else:
-                shown = img.resize((dw, dh), Image.BILINEAR)
+                resized = cv2.resize(self.s.cv_frame, (dw, dh), interpolation=cv2.INTER_LINEAR) if (dw, dh) != (fw, fh) else self.s.cv_frame
+                shown = Image.fromarray(resized)
         if self.fit.get() and self.zoom_level == 1.0:
             ox, oy = (cw - dw) // 2, (ch - dh) // 2
             self.hbar.grid_remove()
@@ -748,13 +842,13 @@ class ViewerWindow:
             return
         nx, ny = self._norm(e)
         now = time.time()
-        if now - self.last_move >= 0.010:
+        if now - self.last_move >= 0.006:
             self.last_move = now
             self.s.send({"t": "mouse_move", "x": nx, "y": ny})
             self.pending_move = None
         else:
             if self.pending_move is None:
-                self.win.after(10, self._flush_move)
+                self.win.after(6, self._flush_move)
             self.pending_move = (nx, ny)
 
     def _flush_move(self):
@@ -802,6 +896,8 @@ class ViewerWindow:
         if e.keysym == "F11":
             self.toggle_fullscreen()
             return "break"
+        if self.key_hook and self.key_hook.running and self._capture_sys_keys_flag:
+            return "break"
         focused = self.win.focus_get()
         if isinstance(focused, (tk.Entry, ttk.Entry, tk.Text, ttk.Combobox)):
             return None
@@ -815,6 +911,8 @@ class ViewerWindow:
 
     def _on_key_up(self, e):
         if e.keysym == "F11":
+            return "break"
+        if self.key_hook and self.key_hook.running and self._capture_sys_keys_flag:
             return "break"
         focused = self.win.focus_get()
         if isinstance(focused, (tk.Entry, ttk.Entry, tk.Text, ttk.Combobox)):
@@ -851,6 +949,9 @@ class ViewerWindow:
         self._destroy()
 
     def _destroy(self):
+        if self.key_hook:
+            self.key_hook.stop()
+            self.key_hook = None
         self.chat.destroy()
         if self.s.file_manager:
             self.s.file_manager.destroy()

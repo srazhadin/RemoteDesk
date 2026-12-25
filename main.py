@@ -6,6 +6,7 @@ import traceback
 def main():
     from remotedesk import winapi
     winapi.set_dpi_aware()
+    winapi.enable_high_res_timer()
     from remotedesk.app import App
     try:
         App().run()

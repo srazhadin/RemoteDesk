@@ -2,8 +2,10 @@
 import ctypes
 import ctypes.util
 import os
+import queue
 import subprocess
 import sys
+import threading
 
 IS_WIN = sys.platform == "win32"
 IS_MAC = sys.platform == "darwin"
@@ -78,6 +80,8 @@ if IS_MAC:
         cg.CGEventCreateScrollWheelEvent.restype = ctypes.c_void_p
         cg.CGEventCreateKeyboardEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint16, ctypes.c_bool]
         cg.CGEventCreateKeyboardEvent.restype = ctypes.c_void_p
+        cg.CGEventSetFlags.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
+        cg.CGEventSetFlags.restype = None
         cg.CGEventCreate.argtypes = [ctypes.c_void_p]
         cg.CGEventCreate.restype = ctypes.c_void_p
         cg.CGEventGetLocation.argtypes = [ctypes.c_void_p]
@@ -115,6 +119,16 @@ VK_TO_MAC_KEYCODE = {
     0x70: 0x7A, 0x71: 0x78, 0x72: 0x63, 0x73: 0x76, 0x74: 0x60, 0x75: 0x61,
     0x76: 0x62, 0x77: 0x64, 0x78: 0x65, 0x79: 0x6D, 0x7A: 0x67, 0x7B: 0x6F,
 }
+
+
+def enable_high_res_timer():
+    """Set Windows system timer resolution to 1ms for smooth 144 FPS pacing."""
+    if not IS_WIN:
+        return
+    try:
+        ctypes.windll.winmm.timeBeginPeriod(1)
+    except Exception:
+        pass
 
 
 def set_dpi_aware():
@@ -213,25 +227,46 @@ def mouse_wheel(delta, horizontal=False):
             cg.CFRelease(ev)
 
 
-def _win_key_input(vk, down):
+def _win_key_input(vk, down, scan=None, extended=None):
     flags = 0 if down else KEYEVENTF_KEYUP
-    if vk in EXTENDED_VK:
+    if extended is None:
+        extended = vk in EXTENDED_VK
+    if extended:
         flags |= KEYEVENTF_EXTENDEDKEY
-    scan = user32.MapVirtualKeyW(vk, 0) & 0xFF
+    if not scan:
+        scan = user32.MapVirtualKeyW(vk, 0) & 0xFF
     inp = INPUT(type=INPUT_KEYBOARD)
-    inp.ki = KEYBDINPUT(vk, scan, flags, 0, 0)
+    inp.ki = KEYBDINPUT(vk, int(scan), flags, 0, 0)
     return inp
 
 
-def key(vk, down):
+_mac_mod_flags = 0
+_MAC_VK_FLAG = {
+    0x10: 0x20000, 0xA0: 0x20000, 0xA1: 0x20000,   # Shift
+    0x11: 0x40000, 0xA2: 0x40000, 0xA3: 0x40000,   # Ctrl
+    0x12: 0x80000, 0xA4: 0x80000, 0xA5: 0x80000,   # Alt / Option
+    0x5B: 0x100000, 0x5C: 0x100000,                # Win / Command
+}
+
+
+def key(vk, down, scan=None, extended=None):
+    global _mac_mod_flags
     if IS_WIN:
         if 0 < vk < 256:
-            _win_send(_win_key_input(vk, down))
+            _win_send(_win_key_input(vk, down, scan=scan, extended=extended))
     elif IS_MAC and cg:
+        flag_bit = _MAC_VK_FLAG.get(vk)
+        if flag_bit:
+            if down:
+                _mac_mod_flags |= flag_bit
+            else:
+                _mac_mod_flags &= ~flag_bit
         mac_code = VK_TO_MAC_KEYCODE.get(vk)
         if mac_code is not None:
             ev = cg.CGEventCreateKeyboardEvent(None, mac_code, bool(down))
             if ev:
+                if _mac_mod_flags:
+                    cg.CGEventSetFlags(ev, _mac_mod_flags)
                 cg.CGEventPost(0, ev)
                 cg.CFRelease(ev)
 
@@ -273,6 +308,114 @@ def cursor_pos():
         except Exception:
             pass
     return 0, 0
+
+
+# ====================================================================== GLOBAL KEY HOOK (WINDOWS)
+class GlobalKeyHook:
+    """Low-level keyboard hook (WH_KEYBOARD_LL) to forward Win, Alt+Tab, Ctrl+Shift+Esc, etc."""
+
+    def __init__(self, get_hwnd_fn, is_active_fn, on_key_fn):
+        self.get_hwnd = get_hwnd_fn
+        self.is_active = is_active_fn
+        self.on_key = on_key_fn
+        self.running = False
+        self._hook = None
+        self._tid = None
+        self._q = queue.Queue()
+        self._proc_ref = None
+
+    def start(self):
+        if not IS_WIN or self.running:
+            return
+        self.running = True
+        threading.Thread(target=self._sender_loop, daemon=True).start()
+        threading.Thread(target=self._hook_loop, daemon=True).start()
+
+    def stop(self):
+        if not self.running:
+            return
+        self.running = False
+        self._q.put(None)
+        if IS_WIN and self._tid:
+            try:
+                user32.PostThreadMessageW(self._tid, 0x0012, 0, 0)  # WM_QUIT
+            except Exception:
+                pass
+
+    def _sender_loop(self):
+        while True:
+            item = self._q.get()
+            if item is None:
+                break
+            try:
+                self.on_key(*item)
+            except Exception:
+                pass
+
+    def _hook_loop(self):
+        WH_KEYBOARD_LL = 13
+        WM_KEYDOWN, WM_SYSKEYDOWN = 0x0100, 0x0104
+        WM_KEYUP, WM_SYSKEYUP = 0x0101, 0x0105
+        LLKHF_EXTENDED = 0x01
+        LLKHF_INJECTED = 0x10
+
+        LRESULT = ctypes.c_ssize_t
+        HOOKPROC = ctypes.WINFUNCTYPE(LRESULT, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+
+        class KBDLLHOOKSTRUCT(ctypes.Structure):
+            _fields_ = [
+                ("vkCode", wintypes.DWORD),
+                ("scanCode", wintypes.DWORD),
+                ("flags", wintypes.DWORD),
+                ("time", wintypes.DWORD),
+                ("dwExtraInfo", ULONG_PTR),
+            ]
+
+        user32.SetWindowsHookExW.argtypes = (ctypes.c_int, HOOKPROC, wintypes.HINSTANCE, wintypes.DWORD)
+        user32.SetWindowsHookExW.restype = ctypes.c_void_p
+        user32.CallNextHookEx.argtypes = (ctypes.c_void_p, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+        user32.CallNextHookEx.restype = LRESULT
+        user32.UnhookWindowsHookEx.argtypes = (ctypes.c_void_p,)
+        user32.UnhookWindowsHookEx.restype = wintypes.BOOL
+        user32.GetForegroundWindow.restype = wintypes.HWND
+        user32.PostThreadMessageW.argtypes = (wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        self._tid = kernel32.GetCurrentThreadId()
+
+        def low_level_proc(nCode, wParam, lParam):
+            if nCode >= 0 and self.running:
+                kb = ctypes.cast(lParam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
+                if not (kb.flags & LLKHF_INJECTED):
+                    vk = int(kb.vkCode)
+                    if vk != 0x7A:  # Keep F11 local for fullscreen toggle
+                        try:
+                            fg = user32.GetForegroundWindow()
+                            hwnd = self.get_hwnd()
+                            if fg and hwnd and fg == hwnd and self.is_active():
+                                if wParam in (WM_KEYDOWN, WM_SYSKEYDOWN, WM_KEYUP, WM_SYSKEYUP):
+                                    down = wParam in (WM_KEYDOWN, WM_SYSKEYDOWN)
+                                    scan = int(kb.scanCode)
+                                    ext = bool(kb.flags & LLKHF_EXTENDED)
+                                    self._q.put((vk, scan, ext, down))
+                                    return 1
+                        except Exception:
+                            pass
+            return user32.CallNextHookEx(self._hook, nCode, wParam, lParam)
+
+        self._proc_ref = HOOKPROC(low_level_proc)
+        self._hook = user32.SetWindowsHookExW(WH_KEYBOARD_LL, self._proc_ref, None, 0)
+        if not self._hook:
+            self.running = False
+            return
+
+        msg = wintypes.MSG()
+        while self.running and user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            user32.TranslateMessage(ctypes.byref(msg))
+            user32.DispatchMessageW(ctypes.byref(msg))
+
+        if self._hook:
+            user32.UnhookWindowsHookEx(self._hook)
+            self._hook = None
 
 
 # Backwards compatibility alias
