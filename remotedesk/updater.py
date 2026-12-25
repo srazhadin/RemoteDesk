@@ -225,6 +225,7 @@ def apply_windows_update(new_exe_path: str):
         f"    Start-Sleep -Milliseconds 400\r\n"
         f"}}\r\n"
         f"if ($ok) {{\r\n"
+        f"    Remove-Item Env:_MEIPASS2, Env:_PYI_APPLICATION_HOME_DIR, Env:_PYI_PARENT_PROCESS_LEVEL, Env:_PYI_ARCHIVE_FILE -ErrorAction SilentlyContinue\r\n"
         f"    Start-Process -FilePath $curExe -ArgumentList '--updated'\r\n"
         f"}}\r\n"
         f"Remove-Item -LiteralPath $oldExe -Force -ErrorAction SilentlyContinue\r\n"
@@ -232,12 +233,21 @@ def apply_windows_update(new_exe_path: str):
     )
     with open(ps1_path, "w", encoding="utf-8-sig") as f:
         f.write(script)
+    clean_env = os.environ.copy()
+    for var in ("_MEIPASS2", "_PYI_APPLICATION_HOME_DIR", "_PYI_PARENT_PROCESS_LEVEL",
+                "_PYI_ARCHIVE_FILE", "PYTHONHOME", "PYTHONPATH"):
+        clean_env.pop(var, None)
+    if "PATH" in clean_env:
+        clean_env["PATH"] = os.pathsep.join(
+            p for p in clean_env["PATH"].split(os.pathsep) if "_MEI" not in p
+        )
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     subprocess.Popen(
         ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", ps1_path],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
+        env=clean_env,
         creationflags=flags,
         close_fds=True,
     )
