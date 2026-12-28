@@ -63,8 +63,8 @@ def tune_socket(sock):
     try:
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1024 * 1024)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024 * 1024)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 2 * 1024 * 1024)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 2 * 1024 * 1024)
     except OSError:
         pass
 
@@ -279,3 +279,29 @@ def relay_connect(relay_host, relay_port, target_id, timeout=20):
     except Exception:
         sock.close()
         raise
+
+
+def send_wol(mac_address: str):
+    """Send Wake-on-LAN magic packet to the given MAC address (e.g. AA:BB:CC:DD:EE:FF)."""
+    clean = "".join(c for c in str(mac_address or "") if c in "0123456789abcdefABCDEF")
+    if len(clean) != 12:
+        raise ValueError("Неверный формат MAC-адреса (пример: AA:BB:CC:DD:EE:FF)")
+    packet = b"\xff" * 6 + bytes.fromhex(clean) * 16
+    targets = {"255.255.255.255"}
+    for ip in local_ips():
+        try:
+            net = ipaddress.ip_network(ip + "/24", strict=False)
+            targets.add(str(net.broadcast_address))
+        except ValueError:
+            pass
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        for t in targets:
+            for port in (9, 7):
+                try:
+                    s.sendto(packet, (t, port))
+                except OSError:
+                    pass
+    finally:
+        s.close()

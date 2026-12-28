@@ -20,7 +20,7 @@ except ImportError:
     HAS_CV2 = False
 
 from . import winapi
-from .capture import decode_frame
+from .capture import HAS_AV, H264Decoder, decode_frame
 from .config import format_id
 from .net import (DIRECT_PORT, ConnectionClosed, SecureConn, discover_lan, is_id,
                   parse_address, relay_connect)
@@ -51,6 +51,7 @@ KEYSYM_VK = {
     **{chr(c): c - 32 for c in range(ord("a"), ord("z") + 1)},
 }
 QUALITY_NAMES = {
+    "auto": "Авто (как в AnyDesk)",
     "ultra": "Ультра (144 FPS, мин. пинг)",
     "speed": "Скорость (144 FPS, 1080p)",
     "balanced": "Баланс (120 FPS)",
@@ -73,6 +74,13 @@ class ViewerSession:
         self.remote_name = self.target
         self.remote_id = ""
         self.native_cursor = False
+        self.codec = "jpeg"
+        self.h264_dec = None
+        self.rec_writer = None
+        self.rec_path = ""
+        self.rec_started_at = 0.0
+        self.rec_size = None
+        self.rec_lock = threading.Lock()
         self.perms = {}
         self.monitors = []
         self.closed = False
@@ -107,7 +115,7 @@ class ViewerSession:
             if tid == str(self.cfg["id"]):
                 raise ConnectionError("Нельзя подключиться к самому себе")
             self._status("Поиск в локальной сети...")
-            found = discover_lan(0.8, tid)
+            found = discover_lan(0.35, tid)
             for f in found:
                 if f["id"] == tid:
                     self._status(f"Найден в локальной сети: {f['ip']}")
@@ -133,7 +141,8 @@ class ViewerSession:
             self.conn = SecureConn(sock, "viewer")
             self._status("Установка защищённого соединения...")
             self.conn.handshake()
-            hello = {"t": "hello", "name": self.cfg["name"], "id": self.cfg["id"], "code": self.code}
+            hello = {"t": "hello", "name": self.cfg["name"], "id": self.cfg["id"], "code": self.code,
+                     "codecs": ["h264", "jpeg"] if HAS_AV else ["jpeg"]}
             if self.trust_token:
                 hello["trust_token"] = self.trust_token
             self.conn.send_json(hello)
@@ -157,6 +166,9 @@ class ViewerSession:
             self.remote_name = m.get("name") or self.remote_name
             self.remote_id = m.get("id", "")
             self.native_cursor = bool(m.get("native_cursor", False))
+            self.codec = m.get("codec", "jpeg")
+            if self.codec == "h264" and HAS_AV:
+                self.h264_dec = H264Decoder()
             if m.get("trust_token"):
                 self.cfg.save_trust_token([self.target, self.remote_id], m["trust_token"])
                 self.app.ui(self.app.refresh_recent)
@@ -221,6 +233,10 @@ class ViewerSession:
             except Exception:
                 pass
             self.conn.close()
+        self.stop_recording()
+        if self.h264_dec:
+            self.h264_dec.close()
+            self.h264_dec = None
         if self in self.app.viewer_sessions:
             self.app.viewer_sessions.remove(self)
         try:
@@ -246,13 +262,83 @@ class ViewerSession:
     def _recv_loop(self):
         while not self.closed:
             kind, payload = self.conn.recv()
-            if kind == b"F":
+            if kind == b"H":
+                self._apply_h264_frame(payload)
+            elif kind == b"F":
                 self._apply_frame(payload)
             elif kind == b"D":
                 self._download_chunk(payload)
             elif kind == b"J":
                 self._handle(json.loads(payload.decode("utf-8")))
         raise ConnectionClosed("Сеанс завершён")
+
+    def start_recording(self, path):
+        if not HAS_CV2:
+            raise RuntimeError("OpenCV недоступен для записи видео")
+        with self.rec_lock:
+            self.rec_path = path
+            self.rec_started_at = time.time()
+            self.rec_size = None
+            if self.rec_writer is not None:
+                self.rec_writer.release()
+                self.rec_writer = None
+
+    def stop_recording(self):
+        with self.rec_lock:
+            path = self.rec_path
+            if self.rec_writer is not None:
+                try:
+                    self.rec_writer.release()
+                except Exception:
+                    pass
+                self.rec_writer = None
+            self.rec_path = ""
+            self.rec_size = None
+            return path
+
+    def _record_rgb(self, rgb):
+        if not self.rec_path or not HAS_CV2:
+            return
+        with self.rec_lock:
+            if not self.rec_path:
+                return
+            fh, fw = rgb.shape[:2]
+            if self.rec_writer is None or self.rec_size != (fw, fh):
+                if self.rec_writer is not None:
+                    self.rec_writer.release()
+                fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+                self.rec_writer = cv2.VideoWriter(self.rec_path, fourcc, 30.0, (fw, fh))
+                self.rec_size = (fw, fh)
+            self.rec_writer.write(rgb[:, :, ::-1])
+
+    def _apply_h264_frame(self, payload):
+        if self.h264_dec is None:
+            return
+        seq, fw, fh, cx, cy, rgb = self.h264_dec.decode(payload)
+        self.send({"t": "ack", "seq": seq})
+        if rgb is not None:
+            with self.img_lock:
+                self.cv_frame = rgb
+            self._record_rgb(rgb)
+            ts = self.target_size
+            if ts and ts != (fw, fh) and HAS_CV2:
+                resized = cv2.resize(rgb, ts, interpolation=cv2.INTER_LINEAR)
+                scaled_pil = Image.fromarray(resized)
+                with self.img_lock:
+                    self.scaled_image = scaled_pil
+                    self.scaled_size = ts
+                    self.img_dirty = True
+            else:
+                pil_full = Image.fromarray(rgb)
+                with self.img_lock:
+                    self.scaled_image = pil_full
+                    self.scaled_size = (fw, fh)
+                    self.img_dirty = True
+            self.frames += 1
+        if (cx, cy) != self.cursor:
+            with self.img_lock:
+                self.cursor = (cx, cy)
+                self.cursor_dirty = True
 
     def _decode_cv_tile(self, item):
         x, y, w, h, data = item
@@ -328,6 +414,7 @@ class ViewerSession:
         t = m.get("t")
         if t == "pong":
             self.rtt = (time.time() - float(m.get("ts", time.time()))) * 1000
+            self.send({"t": "rtt_report", "rtt": round(self.rtt, 1)})
         elif t == "clip":
             self.app.ui(self.app.set_clipboard_from_remote, str(m.get("text", "")))
         elif t == "chat":
@@ -523,6 +610,12 @@ class ViewerWindow:
         self.capture_sys_keys = tk.BooleanVar(value=True)
         self._view_only_flag = False
         self._capture_sys_keys_flag = True
+        self.draw_mode = False
+        self.draw_color = "#ff3b30"
+        self._draw_colors = ("#ff3b30", "#00e676", "#ffd60a", "#0a84ff")
+        self._draw_last = None
+        self.privacy_on = False
+        self.recording = False
         self._win_hwnd = None
         self.key_hook = None
         self.fullscreen = False
@@ -612,6 +705,10 @@ class ViewerWindow:
         self.files_btn = btn("📁 Файлы", self.open_files)
         btn("💬 Чат", lambda: self.chat.show())
         btn("📷 Снимок", self.screenshot)
+        self.draw_btn = btn("✏ Рисовать", self.toggle_draw_mode)
+        btn("🧹", self.clear_drawings)
+        self.priv_btn = btn("🕶 Приватность", self.toggle_privacy)
+        self.rec_btn = btn("⏺ Запись", self.toggle_recording)
         btn("⛶ Полный экран", self.toggle_fullscreen)
 
         ttk.Separator(bar, orient="vertical").pack(side="left", fill="y", padx=4)
@@ -726,8 +823,61 @@ class ViewerWindow:
         hint.place(relx=0.5, y=10, anchor="n")
         self.win.after(2500, hint.destroy)
 
+    def toggle_draw_mode(self):
+        if self.draw_mode:
+            idx = (self._draw_colors.index(self.draw_color) + 1) % len(self._draw_colors)
+            if idx == 0:
+                self.draw_mode = False
+                self._draw_last = None
+                self.draw_btn.configure(text="✏ Рисовать")
+                self._hide_hud()
+            else:
+                self.draw_color = self._draw_colors[idx]
+                self._show_hud(f"✏ Режим рисования (цвет {idx + 1}/4). ПКМ — очистить.", timeout=2000)
+        else:
+            self.draw_mode = True
+            self.draw_btn.configure(text="✏ Рисование: ВКЛ")
+            self._show_hud("✏ Режим рисования включён. Рисуйте ЛКМ, повторное нажатие меняет цвет.", timeout=2500)
+        self._update_canvas_cursor()
+
+    def clear_drawings(self):
+        self.s.send({"t": "draw_clear"})
+        self.show_toast("Рисунки очищены", timeout=1500)
+
+    def toggle_privacy(self):
+        if not self.s.perms.get("system"):
+            self.show_toast("Нет разрешения на управление системой")
+            return
+        self.privacy_on = not self.privacy_on
+        self.s.send({"t": "privacy", "enabled": self.privacy_on})
+        self.priv_btn.configure(text="🕶 Приватность: ВКЛ" if self.privacy_on else "🕶 Приватность")
+        self.show_toast("Чёрный экран на удалённом ПК включён" if self.privacy_on else "Экран на удалённом ПК восстановлен")
+
+    def toggle_recording(self):
+        if not self.recording:
+            if not HAS_CV2:
+                messagebox.showerror("Запись", "Модуль OpenCV не найден.", parent=self.win)
+                return
+            out_dir = self.app.cfg["download_dir"] if os.path.isdir(self.app.cfg["download_dir"]) else os.path.expanduser("~")
+            path = os.path.join(out_dir, time.strftime("RemoteDesk_%Y%m%d_%H%M%S.mp4"))
+            try:
+                self.s.start_recording(path)
+                self.recording = True
+                self.rec_btn.configure(text="⏹ Стоп 00:00")
+                self.show_toast(f"Запись сеанса начата: {os.path.basename(path)}")
+            except Exception as e:
+                messagebox.showerror("Запись", str(e), parent=self.win)
+        else:
+            saved = self.s.stop_recording()
+            self.recording = False
+            self.rec_btn.configure(text="⏺ Запись")
+            if saved:
+                self.show_toast(f"Видео сохранено: {saved}", timeout=3500)
+
     def _update_canvas_cursor(self):
-        if self.host_active:
+        if self.draw_mode:
+            cur = "pencil"
+        elif self.host_active:
             cur = "crosshair"
         elif self._can_control() and self.s.native_cursor:
             cur = "none"
@@ -876,8 +1026,15 @@ class ViewerWindow:
         kbps = (recv - b0) / dt / 1024
         rtt_val = self.s.rtt
         rtt_str = f"{rtt_val:.0f} мс" if rtt_val is not None else "—"
+        codec_str = "H.264" if self.s.codec == "h264" else "JPEG"
+        if self.recording and self.s.rec_started_at:
+            el = int(time.time() - self.s.rec_started_at)
+            try:
+                self.rec_btn.configure(text=f"⏹ Стоп {el // 60:02d}:{el % 60:02d}")
+            except tk.TclError:
+                pass
         try:
-            self.stats.configure(text=f"{fps:4.1f} к/с   {kbps:6.0f} КБ/с   пинг {rtt_str}")
+            self.stats.configure(text=f"{codec_str}  {fps:4.1f} к/с   {kbps:6.0f} КБ/с   пинг {rtt_str}")
         except tk.TclError:
             return
         self._last_stats = (now, self.s.frames, recv)
@@ -897,6 +1054,12 @@ class ViewerWindow:
         if not self._can_control():
             return
         nx, ny = self._norm(e)
+        if self.draw_mode and (getattr(e, "state", 0) & 0x0100):  # Left button held
+            if self._draw_last is not None:
+                self.s.send({"t": "draw", "x0": self._draw_last[0], "y0": self._draw_last[1],
+                             "x1": nx, "y1": ny, "color": self.draw_color})
+            self._draw_last = (nx, ny)
+            return
         now = time.time()
         if now - self.last_move >= 0.006:
             self.last_move = now
@@ -919,6 +1082,12 @@ class ViewerWindow:
         if not self.s.perms.get("control") or self.view_only.get() or self.ended:
             return
         nx, ny = self._norm(e)
+        if self.draw_mode:
+            if button == "left":
+                self._draw_last = (nx, ny) if down else None
+            elif button == "right" and down:
+                self.clear_drawings()
+            return
         self.s.send({"t": "mouse_btn", "b": button, "down": down, "x": nx, "y": ny})
 
     def _on_wheel(self, e, horizontal=False):

@@ -15,7 +15,7 @@ import zipfile
 import mss
 
 from . import APP_VERSION, winapi
-from .capture import HAS_DXCAM, ScreenEncoder
+from .capture import HAS_AV, HAS_DXCAM, H264Encoder, ScreenEncoder
 from .net import (DISCOVERY_PORT, ConnectionClosed, SecureConn, recv_msg, send_msg,
                   tune_socket)
 
@@ -261,6 +261,9 @@ class HostSession(threading.Thread):
         self.last_synthetic_pos = pos
         self.last_host_pos = pos
         self._last_hover_protected = False
+        self.codec = "jpeg"
+        self.rtt_ms = 10.0
+        self.privacy_curtain = None
         self.overlay = None
 
     # ------------------------------------------------------------------ helpers
@@ -310,6 +313,8 @@ class HostSession(threading.Thread):
                 return
             self.peer_name = str(hello.get("name", "?"))[:64]
             self.peer_id = str(hello.get("id", "?"))[:16]
+            peer_codecs = hello.get("codecs") or ["jpeg"]
+            self.codec = "h264" if (HAS_AV and "h264" in peer_codecs) else "jpeg"
 
             trusted = self.service.cfg.verify_trusted_peer(self.peer_id, hello.get("trust_token"))
             granted_token = None
@@ -318,6 +323,8 @@ class HostSession(threading.Thread):
                 if trusted.get("name") != self.peer_name:
                     trusted["name"] = self.peer_name
                     self.service.cfg.save()
+            elif self.service.cfg.verify_unattended_password(hello.get("code")):
+                perms = dict(DEFAULT_PERMS)
             else:
                 if not str(hello.get("code") or "").strip():
                     self.send_safe({"t": "reject", "reason": "Автоподключение не разрешено на этом ПК. Введите 6-значный код сессии."})
@@ -367,7 +374,8 @@ class HostSession(threading.Thread):
             self.monitor_geom = monitors[0] if monitors else None
             accept_msg = {"t": "accept", "perms": self.perms, "monitors": monitors,
                           "name": self.service.cfg["name"], "id": self.service.cfg["id"],
-                          "version": APP_VERSION, "native_cursor": bool(HAS_DXCAM)}
+                          "version": APP_VERSION, "native_cursor": bool(HAS_DXCAM),
+                          "codec": self.codec}
             if granted_token:
                 accept_msg["trust_token"] = granted_token
             self.send_safe(accept_msg)
@@ -403,7 +411,8 @@ class HostSession(threading.Thread):
 
     # ------------------------------------------------------------------ screen streaming
     def _capture_loop(self):
-        enc = ScreenEncoder()
+        enc = H264Encoder() if self.codec == "h264" else ScreenEncoder()
+        pkt_kind = b"H" if self.codec == "h264" else b"F"
         seq = 0
         try:
             while not self._stop.is_set():
@@ -419,6 +428,8 @@ class HostSession(threading.Thread):
                 if self._force_full:
                     enc.force_full = True
                     self._force_full = False
+                if hasattr(enc, "adapt_network"):
+                    enc.adapt_network(self.rtt_ms, self._inflight)
                 with self._cond:
                     while self._inflight >= 5 and not self._stop.is_set():
                         if not self._cond.wait(1.0):
@@ -432,14 +443,14 @@ class HostSession(threading.Thread):
                     # desktop switch (UAC / lock screen) - recreate capturer
                     time.sleep(0.5)
                     enc.close()
-                    enc = ScreenEncoder()
+                    enc = H264Encoder() if self.codec == "h264" else ScreenEncoder()
                     continue
                 if frame is None:
                     self._stop.wait(0.002 if enc.using_dxcam else min(0.012, 1.0 / enc.fps))
                     continue
                 with self._cond:
                     self._inflight += 1
-                self.conn.send(b"F", frame)
+                self.conn.send(pkt_kind, frame)
                 seq = (seq + 1) & 0xFFFFFFFF
                 if not enc.using_dxcam:
                     spent = time.perf_counter() - t0
@@ -516,6 +527,18 @@ class HostSession(threading.Thread):
                 self._cond.notify_all()
         elif t == "ping":
             self.send_safe({"t": "pong", "ts": m.get("ts")})
+        elif t == "rtt_report":
+            self.rtt_ms = float(m.get("rtt", 10.0))
+        elif t == "privacy" and self.perms.get("system"):
+            self.app.ui(self.app.set_privacy_curtain, self, bool(m.get("enabled")))
+        elif t == "draw" and control:
+            p0 = self._to_screen(m.get("x0", 0), m.get("y0", 0))
+            p1 = self._to_screen(m.get("x1", 0), m.get("y1", 0))
+            if p0 and p1:
+                self.app.ui(self.app.overlay_draw, self, p0[0], p0[1], p1[0], p1[1],
+                            str(m.get("color", "#ff3b30")))
+        elif t == "draw_clear" and control:
+            self.app.ui(self.app.overlay_clear_draw, self)
         elif t == "mouse_move" and control:
             p = self._to_screen(m["x"], m["y"])
             if p:

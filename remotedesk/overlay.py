@@ -103,6 +103,18 @@ class PointerOverlay:
         oy = sy - self.geom["top"]
         self._animate_ripple(rip_id, ox, oy, r=8)
 
+    def draw_segment(self, sx0, sy0, sx1, sy1, color="#ff3b30", width=4):
+        """Draw a whiteboard stroke segment on the host overlay."""
+        ox0 = sx0 - self.geom["left"]
+        oy0 = sy0 - self.geom["top"]
+        ox1 = sx1 - self.geom["left"]
+        oy1 = sy1 - self.geom["top"]
+        self.canvas.create_line(ox0, oy0, ox1, oy1, fill=color, width=width,
+                                capstyle="round", joinstyle="round", tags="draw")
+
+    def clear_drawings(self):
+        self.canvas.delete("draw")
+
     def _animate_ripple(self, rip_id, ox, oy, r):
         # Remove previous frame for this specific ripple
         self.canvas.delete(rip_id)
@@ -130,6 +142,50 @@ class PointerOverlay:
         else:
             # Finished: clean up completely so nothing is left on the screen
             self.canvas.delete(rip_id)
+
+    def destroy(self):
+        try:
+            self.win.destroy()
+        except tk.TclError:
+            pass
+
+
+class PrivacyCurtain:
+    """Fullscreen black click-through curtain on host excluded from screen capture (WDA_EXCLUDEFROMCAPTURE)."""
+
+    def __init__(self, root, monitor_geom=None):
+        self.root = root
+        self.win = tk.Toplevel(root)
+        self.win.title("RemoteDeskPrivacyCurtain")
+        self.win.overrideredirect(True)
+        self.win.attributes("-topmost", True)
+        self.win.configure(bg="black")
+        geom = monitor_geom or {"left": 0, "top": 0, "width": 1920, "height": 1080}
+        gx, gy, gw, gh = geom["left"], geom["top"], geom["width"], geom["height"]
+        self.win.geometry(f"{gw}x{gh}+{gx}+{gy}")
+        tk.Label(
+            self.win,
+            text="🔒 Режим приватности RemoteDesk\nЭкран скрыт для окружающих во время удалённого сеанса",
+            bg="black", fg="#3a3d45", font=("Segoe UI", 14, "bold"), justify="center",
+        ).place(relx=0.5, rely=0.5, anchor="center")
+        self._apply_win_flags()
+
+    def _apply_win_flags(self):
+        if not winapi.IS_WIN:
+            return
+        self.win.update_idletasks()
+        try:
+            hwnd = winapi.user32.GetParent(self.win.winfo_id()) or self.win.winfo_id()
+            GWL_EXSTYLE = -20
+            WS_EX_LAYERED = 0x00080000
+            WS_EX_TRANSPARENT = 0x00000020
+            WS_EX_TOOLWINDOW = 0x00000080
+            style = winapi.user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+            winapi.user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW)
+            # Exclude curtain from DXGI/GDI screen capture (WDA_EXCLUDEFROMCAPTURE = 0x11)
+            winapi.user32.SetWindowDisplayAffinity(hwnd, 0x00000011)
+        except Exception:
+            pass
 
     def destroy(self):
         try:

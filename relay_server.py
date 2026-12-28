@@ -188,8 +188,10 @@ class Relay:
         viewer.settimeout(None)
         sock.settimeout(None)
         try:
-            viewer.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            for s in (viewer, sock):
+                s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1024 * 1024)
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024 * 1024)
         except OSError:
             pass
         ev.set()
@@ -200,7 +202,7 @@ class Relay:
 def pipe(src, dst):
     try:
         while True:
-            data = src.recv(65536)
+            data = src.recv(262144)
             if not data:
                 break
             dst.sendall(data)

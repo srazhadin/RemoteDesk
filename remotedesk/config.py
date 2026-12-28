@@ -34,9 +34,13 @@ DEFAULTS = {
     "relay_port": 39110,
     "direct_port": DIRECT_PORT,
     "accept_incoming": True,
-    "quality": "balanced",
+    "quality": "auto",
     "github_repo": GITHUB_REPO,
     "auto_check_updates": True,
+    "minimize_to_tray": True,
+    "unattended_password_hash": "",
+    "unattended_salt": "",
+    "favorites": [],       # [{"target": "...", "name": "...", "mac": "...", "note": "..."}]
     "recent": [],          # [{"target": "...", "name": "..."}]
     "trusted_peers": {},   # {peer_id: {"name": ..., "token_hash": ..., "perms": ..., "added_at": ...}}
     "trusted_tokens": {},  # {normalized_target: token}
@@ -182,6 +186,52 @@ class Config:
         if changed:
             self.data["trusted_tokens"] = tokens
             self.save()
+
+    # ------------------------------------------------------------------ unattended access
+    def set_unattended_password(self, password: str):
+        pw = str(password or "")
+        if not pw:
+            self.data["unattended_password_hash"] = ""
+            self.data["unattended_salt"] = ""
+        else:
+            salt = secrets.token_hex(16)
+            h = hashlib.pbkdf2_hmac("sha256", pw.encode("utf-8"), salt.encode("utf-8"), 100_000).hex()
+            self.data["unattended_salt"] = salt
+            self.data["unattended_password_hash"] = h
+        self.save()
+
+    def has_unattended_password(self) -> bool:
+        return bool(self.data.get("unattended_password_hash") and self.data.get("unattended_salt"))
+
+    def verify_unattended_password(self, password: str) -> bool:
+        h = self.data.get("unattended_password_hash") or ""
+        salt = self.data.get("unattended_salt") or ""
+        pw = str(password or "")
+        if not h or not salt or not pw:
+            return False
+        actual = hashlib.pbkdf2_hmac("sha256", pw.encode("utf-8"), salt.encode("utf-8"), 100_000).hex()
+        return hmac.compare_digest(actual, h)
+
+    # ------------------------------------------------------------------ favorites / address book
+    def add_favorite(self, target: str, name: str = "", mac: str = "", note: str = ""):
+        nt = _norm_target(target)
+        if not nt:
+            return
+        favs = [f for f in (self.data.get("favorites") or []) if _norm_target(f.get("target")) != nt]
+        favs.insert(0, {
+            "target": str(target).strip(),
+            "name": str(name or target).strip(),
+            "mac": str(mac or "").strip(),
+            "note": str(note or "").strip(),
+        })
+        self.data["favorites"] = favs[:100]
+        self.save()
+
+    def remove_favorite(self, target: str):
+        nt = _norm_target(target)
+        favs = [f for f in (self.data.get("favorites") or []) if _norm_target(f.get("target")) != nt]
+        self.data["favorites"] = favs
+        self.save()
 
 
 def format_id(i):

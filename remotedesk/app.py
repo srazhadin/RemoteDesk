@@ -6,14 +6,21 @@ import tempfile
 import threading
 import time
 import tkinter as tk
-from tkinter import messagebox, ttk
+from tkinter import messagebox, simpledialog, ttk
 import webbrowser
+
+try:
+    import pystray
+    from PIL import Image as PILImage
+    HAS_TRAY = True
+except ImportError:
+    HAS_TRAY = False
 
 from . import APP_NAME, APP_VERSION, GITHUB_REPO
 from .config import Config, format_id
 from .host import DEFAULT_PERMS, HostService
-from .net import check_relay_accessible, discover_lan, local_ips
-from .overlay import PointerOverlay
+from .net import check_relay_accessible, discover_lan, local_ips, send_wol
+from .overlay import PointerOverlay, PrivacyCurtain
 from . import updater, upnp
 from .ui_common import (ACCENT, BG, FG, GREEN, MUTED, PANEL, PANEL2, ChatWindow, apply_theme,
                         center, human_size)
@@ -42,11 +49,15 @@ class App:
         self._protected_focused = False
         self._update_info = None
         self._update_banner = None
+        self._tray_icon = None
+        self._tray_notified = False
         self._build()
         self.host = HostService(self)
         self.host.start()
         self.refresh_identity()
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+        if HAS_TRAY:
+            self._start_tray()
         self.root.after(20, self._pump)
         self.root.after(200, self._update_protected_state)
         self.root.after(1000, self._clip_poll)
@@ -177,19 +188,31 @@ class App:
             style="Muted.TLabel", wraplength=380)
         self.trust_hint_label.pack(anchor="w", pady=(8, 0))
 
-        # ---- bottom: recent + LAN + trusted
+        # ---- bottom: favorites + recent + LAN + trusted
         nb = ttk.Notebook(body)
         nb.grid(row=1, column=0, columnspan=2, sticky="nsew", pady=(14, 0))
+        fav = ttk.Frame(nb, style="Panel.TFrame")
         rec = ttk.Frame(nb, style="Panel.TFrame")
         lan = ttk.Frame(nb, style="Panel.TFrame")
         tr = ttk.Frame(nb, style="Panel.TFrame")
+        nb.add(fav, text="⭐ Избранное")
         nb.add(rec, text="Недавние сеансы")
         nb.add(lan, text="Локальная сеть")
         nb.add(tr, text="Доверенные ПК")
+
+        self.fav_tree = self._tree(fav, ("Адрес", "Имя", "MAC (WoL)", "Заметка"))
+        self.fav_tree.bind("<Double-1>", lambda e: self._pick_and_connect(self.fav_tree))
+        fb = ttk.Frame(fav, style="Panel.TFrame")
+        fb.pack(fill="x", padx=6, pady=(0, 6))
+        ttk.Button(fb, text="+ Добавить", command=self._add_favorite_dialog).pack(side="left")
+        ttk.Button(fb, text="⚡ Разбудить (WoL)", command=self._wake_selected_favorite).pack(side="left", padx=6)
+        ttk.Button(fb, text="Удалить", command=self._remove_favorite).pack(side="right")
+
         self.recent_tree = self._tree(rec, ("Адрес", "Имя"))
         self.recent_tree.bind("<Double-1>", lambda e: self._pick(self.recent_tree))
         rb = ttk.Frame(rec, style="Panel.TFrame")
         rb.pack(fill="x", padx=6, pady=(0, 6))
+        ttk.Button(rb, text="⭐ В избранное", command=self._add_recent_to_favorites).pack(side="left")
         ttk.Button(rb, text="Удалить из списка", command=self._remove_recent).pack(side="right")
         self.lan_tree = self._tree(lan, ("ID", "Имя", "IP"))
         self.lan_tree.bind("<Double-1>", lambda e: self._pick(self.lan_tree))
@@ -200,6 +223,7 @@ class App:
         tb = ttk.Frame(tr, style="Panel.TFrame")
         tb.pack(fill="x", padx=6, pady=(0, 6))
         ttk.Button(tb, text="Запретить автоподключение", command=self._revoke_selected_trusted).pack(side="right")
+        self.refresh_favorites()
         self.refresh_recent()
         self.refresh_trusted()
 
@@ -219,6 +243,71 @@ class App:
         if sel:
             vals = tree.item(sel[0], "values")
             self.target_var.set(vals[0])
+
+    def _pick_and_connect(self, tree):
+        self._pick(tree)
+        t = self.target_var.get().strip()
+        if t and self.cfg.get_trust_token(t):
+            self.connect()
+
+    def refresh_favorites(self):
+        if not hasattr(self, "fav_tree"):
+            return
+        self.fav_tree.delete(*self.fav_tree.get_children())
+        for idx, f in enumerate(self.cfg["favorites"] or []):
+            target = f.get("target", "")
+            name = f.get("name", target)
+            if self.cfg.get_trust_token(target):
+                name = f"⚡ {name}"
+            self.fav_tree.insert("", "end", iid=f"fav_{idx}",
+                                 values=(target, name, f.get("mac", ""), f.get("note", "")))
+
+    def _add_favorite_dialog(self, default_target="", default_name=""):
+        target = simpledialog.askstring("Избранное", "ID или IP-адрес компьютера:",
+                                        initialvalue=default_target, parent=self.root)
+        if not target or not target.strip():
+            return
+        name = simpledialog.askstring("Избранное", "Название (имя компьютера):",
+                                      initialvalue=default_name or target.strip(), parent=self.root) or target.strip()
+        mac = simpledialog.askstring("Избранное", "MAC-адрес для Wake-on-LAN (необязательно):",
+                                     initialvalue="", parent=self.root) or ""
+        note = simpledialog.askstring("Избранное", "Заметка (необязательно):",
+                                      initialvalue="", parent=self.root) or ""
+        self.cfg.add_favorite(target.strip(), name.strip(), mac.strip(), note.strip())
+        self.refresh_favorites()
+
+    def _add_recent_to_favorites(self):
+        sel = self.recent_tree.selection()
+        if not sel:
+            return
+        vals = self.recent_tree.item(sel[0], "values")
+        target = vals[0]
+        name = str(vals[1]).lstrip("⚡ ").strip()
+        self._add_favorite_dialog(target, name)
+
+    def _remove_favorite(self):
+        sel = self.fav_tree.selection()
+        if not sel:
+            return
+        target = self.fav_tree.item(sel[0], "values")[0]
+        self.cfg.remove_favorite(target)
+        self.refresh_favorites()
+
+    def _wake_selected_favorite(self):
+        sel = self.fav_tree.selection()
+        if not sel:
+            messagebox.showinfo(APP_NAME, "Выберите компьютер из списка избранных", parent=self.root)
+            return
+        vals = self.fav_tree.item(sel[0], "values")
+        mac = vals[2] if len(vals) > 2 else ""
+        if not mac:
+            messagebox.showwarning(APP_NAME, "Для этого ПК не указан MAC-адрес", parent=self.root)
+            return
+        try:
+            send_wol(mac)
+            self.statusbar.configure(text=f"⚡ Magic Packet (Wake-on-LAN) отправлен на {mac}")
+        except Exception as e:
+            messagebox.showerror("Wake-on-LAN", str(e), parent=self.root)
 
     def refresh_recent(self):
         self.recent_tree.delete(*self.recent_tree.get_children())
@@ -386,6 +475,9 @@ class App:
         self.statusbar.configure(text=f"К вам подключён: {session.peer_name}")
 
     def on_host_session_ended(self, session):
+        if getattr(session, "privacy_curtain", None):
+            session.privacy_curtain.destroy()
+            session.privacy_curtain = None
         if getattr(session, "overlay", None):
             session.overlay.destroy()
             session.overlay = None
@@ -407,6 +499,24 @@ class App:
     def add_overlay_ripple(self, session, sx, sy):
         if getattr(session, "overlay", None):
             session.overlay.add_ripple(sx, sy)
+
+    def overlay_draw(self, session, x0, y0, x1, y1, color):
+        if getattr(session, "overlay", None):
+            session.overlay.draw_segment(x0, y0, x1, y1, color=color)
+
+    def overlay_clear_draw(self, session):
+        if getattr(session, "overlay", None):
+            session.overlay.clear_drawings()
+
+    def set_privacy_curtain(self, session, enabled):
+        curtain = getattr(session, "privacy_curtain", None)
+        if enabled:
+            if curtain is None:
+                session.privacy_curtain = PrivacyCurtain(self.root, session.monitor_geom)
+        else:
+            if curtain is not None:
+                curtain.destroy()
+                session.privacy_curtain = None
 
     def get_all_windows(self):
         wins = [self.root]
@@ -544,14 +654,49 @@ class App:
     def about(self):
         messagebox.showinfo(
             APP_NAME,
-            f"{APP_NAME} {APP_VERSION}\n\nУдалённый доступ с обязательным подтверждением.\n"
+            f"{APP_NAME} {APP_VERSION}\n\nУдалённый доступ уровня AnyDesk.\n"
+            "• Видеопоток H.264 (Zero-Latency) + адаптивный битрейт до 144 FPS\n"
             "• Сквозное шифрование X25519 + AES-256-GCM\n"
-            "• Подключение по ID (LAN / relay) или IP\n"
-            "• Управление мышью и клавиатурой, несколько мониторов\n"
-            "• Передача файлов, буфер обмена, чат, снимки экрана",
+            "• Подключение по 9-значному ID (LAN / Relay) или IP\n"
+            "• Постоянный пароль, доверенные ПК, избранное, Wake-on-LAN\n"
+            "• Передача файлов и папок, буфер обмена, чат, запись MP4, рисование, приватность",
             parent=self.root)
 
+    def _start_tray(self):
+        if not HAS_TRAY or self._tray_icon is not None:
+            return
+        base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        png_path = os.path.join(base, "assets", "icon.png")
+        try:
+            img = PILImage.open(png_path) if os.path.exists(png_path) else PILImage.new("RGB", (64, 64), ACCENT)
+        except Exception:
+            img = PILImage.new("RGB", (64, 64), ACCENT)
+        menu = pystray.Menu(
+            pystray.MenuItem("Открыть RemoteDesk", lambda _icon, _item: self.ui(self.show_window), default=True),
+            pystray.MenuItem("Копировать мой ID", lambda _icon, _item: self.ui(self.copy_id)),
+            pystray.MenuItem("Выход", lambda _icon, _item: self.ui(self.force_quit)),
+        )
+        self._tray_icon = pystray.Icon(APP_NAME, img, f"{APP_NAME} {APP_VERSION}", menu)
+        threading.Thread(target=self._tray_icon.run, daemon=True).start()
+
+    def show_window(self):
+        self.root.deiconify()
+        self.root.lift()
+        self.root.focus_force()
+
     def on_close(self):
+        if HAS_TRAY and self.cfg["minimize_to_tray"]:
+            self.root.withdraw()
+            if not self._tray_notified and self._tray_icon is not None:
+                self._tray_notified = True
+                try:
+                    self._tray_icon.notify("RemoteDesk продолжает работать в фоне (трей)", APP_NAME)
+                except Exception:
+                    pass
+            return
+        self.force_quit()
+
+    def force_quit(self):
         active = len(self.host.sessions) + len(self.viewer_sessions)
         if active and not messagebox.askyesno(APP_NAME, "Есть активные сеансы. Завершить их и выйти?",
                                               parent=self.root):
@@ -559,6 +704,12 @@ class App:
         for vs in list(self.viewer_sessions):
             vs.disconnect()
         self.host.stop()
+        if self._tray_icon is not None:
+            try:
+                self._tray_icon.stop()
+            except Exception:
+                pass
+            self._tray_icon = None
         self.root.destroy()
 
     def run(self):
@@ -736,7 +887,7 @@ class SettingsDialog:
         w.resizable(False, False)
         w.transient(app.root)
         w.grab_set()
-        center(w, 540, 560, app.root)
+        center(w, 550, 620, app.root)
         frm = ttk.Frame(w, style="Panel.TFrame", padding=18)
         frm.pack(fill="both", expand=True)
         frm.columnconfigure(1, weight=1)
@@ -749,7 +900,10 @@ class SettingsDialog:
             "download_dir": tk.StringVar(value=cfg["download_dir"]),
             "github_repo": tk.StringVar(value=cfg["github_repo"]),
             "auto_check_updates": tk.BooleanVar(value=bool(cfg["auto_check_updates"])),
+            "minimize_to_tray": tk.BooleanVar(value=bool(cfg["minimize_to_tray"])),
+            "unattended_pw": tk.StringVar(value=""),
         }
+        self._clear_unattended = False
 
         # Name
         r = 0
@@ -799,8 +953,28 @@ class SettingsDialog:
         r += 1
         ttk.Checkbutton(frm, text="Автоматически проверять обновления при запуске",
                         variable=self.vars["auto_check_updates"]).grid(
+            row=r, column=1, sticky="w", padx=(8, 0), pady=(0, 4)
+        )
+
+        r += 1
+        ttk.Checkbutton(frm, text="Сворачивать в системный трей при закрытии окна",
+                        variable=self.vars["minimize_to_tray"]).grid(
             row=r, column=1, sticky="w", padx=(8, 0), pady=(0, 6)
         )
+
+        # Unattended password
+        r += 1
+        ttk.Label(frm, text="Постоянный пароль:", style="Panel.TLabel").grid(row=r, column=0, sticky="w", pady=5)
+        pw_box = ttk.Frame(frm, style="Panel.TFrame")
+        pw_box.grid(row=r, column=1, sticky="ew", pady=5, padx=(8, 0))
+        pw_box.columnconfigure(0, weight=1)
+        ttk.Entry(pw_box, textvariable=self.vars["unattended_pw"], show="*").grid(row=0, column=0, sticky="ew")
+        ttk.Button(pw_box, text="Сбросить", command=self._reset_unattended_pw).grid(row=0, column=1, padx=(6, 0))
+
+        r += 1
+        pw_hint = "Установлен (оставьте пустым, чтобы не менять)" if cfg.has_unattended_password() else "Не задан (введите, чтобы входить без подтверждения)"
+        self.pw_hint_lbl = ttk.Label(frm, text=pw_hint, style="Muted.TLabel")
+        self.pw_hint_lbl.grid(row=r, column=1, sticky="w", padx=(8, 0), pady=(0, 4))
 
         # Instructions banner
         r += 1
@@ -821,6 +995,11 @@ class SettingsDialog:
         btns.grid(row=r, column=0, columnspan=2, sticky="e", pady=(16, 0))
         ttk.Button(btns, text="Отмена", command=w.destroy).pack(side="right")
         ttk.Button(btns, text="Сохранить", style="Accent.TButton", command=self.save).pack(side="right", padx=8)
+
+    def _reset_unattended_pw(self):
+        self._clear_unattended = True
+        self.vars["unattended_pw"].set("")
+        self.pw_hint_lbl.configure(text="Будет удалён после сохранения", foreground=ACCENT)
 
     def check_github_now(self):
         raw = self.vars["github_repo"].get().strip()
@@ -895,6 +1074,12 @@ class SettingsDialog:
         cfg["download_dir"] = self.vars["download_dir"].get().strip() or cfg["download_dir"]
         cfg["github_repo"] = gh
         cfg["auto_check_updates"] = bool(self.vars["auto_check_updates"].get())
+        cfg["minimize_to_tray"] = bool(self.vars["minimize_to_tray"].get())
+        new_pw = self.vars["unattended_pw"].get().strip()
+        if self._clear_unattended:
+            cfg.set_unattended_password("")
+        elif new_pw:
+            cfg.set_unattended_password(new_pw)
         cfg.save()
         self.app.host.restart_network()
         self.win.destroy()
