@@ -22,6 +22,7 @@ except ImportError:
 from . import winapi
 from .capture import HAS_AV, H264Decoder, decode_frame
 from .config import format_id
+from .gl_view import GLVideoView, HAS_GL
 from .net import (DIRECT_PORT, ConnectionClosed, SecureConn, discover_lan, is_id,
                   parse_address, relay_connect)
 from .ui_common import (ACCENT, BG, FG, GREEN, MUTED, PANEL, ChatWindow, center, human_size)
@@ -75,6 +76,8 @@ class ViewerSession:
         self.remote_id = ""
         self.native_cursor = False
         self.codec = "jpeg"
+        self.encoder_name = ""
+        self.use_gl = False
         self.h264_dec = None
         self.rec_writer = None
         self.rec_path = ""
@@ -319,21 +322,24 @@ class ViewerSession:
         if rgb is not None:
             with self.img_lock:
                 self.cv_frame = rgb
+                if self.use_gl:
+                    self.img_dirty = True
             self._record_rgb(rgb)
-            ts = self.target_size
-            if ts and ts != (fw, fh) and HAS_CV2:
-                resized = cv2.resize(rgb, ts, interpolation=cv2.INTER_LINEAR)
-                scaled_pil = Image.fromarray(resized)
-                with self.img_lock:
-                    self.scaled_image = scaled_pil
-                    self.scaled_size = ts
-                    self.img_dirty = True
-            else:
-                pil_full = Image.fromarray(rgb)
-                with self.img_lock:
-                    self.scaled_image = pil_full
-                    self.scaled_size = (fw, fh)
-                    self.img_dirty = True
+            if not self.use_gl:
+                ts = self.target_size
+                if ts and ts != (fw, fh) and HAS_CV2:
+                    resized = cv2.resize(rgb, ts, interpolation=cv2.INTER_LINEAR)
+                    scaled_pil = Image.fromarray(resized)
+                    with self.img_lock:
+                        self.scaled_image = scaled_pil
+                        self.scaled_size = ts
+                        self.img_dirty = True
+                else:
+                    pil_full = Image.fromarray(rgb)
+                    with self.img_lock:
+                        self.scaled_image = pil_full
+                        self.scaled_size = (fw, fh)
+                        self.img_dirty = True
             self.frames += 1
         if (cx, cy) != self.cursor:
             with self.img_lock:
@@ -363,20 +369,24 @@ class ViewerSession:
                         th, tw = rgb.shape[:2]
                         self.cv_frame[ty:ty + th, tx:tx + tw] = rgb
             self.send({"t": "ack", "seq": seq})
-            ts = self.target_size
-            if ts and ts != (fw, fh):
-                resized = cv2.resize(self.cv_frame, ts, interpolation=cv2.INTER_LINEAR)
-                scaled_pil = Image.fromarray(resized)
+            if self.use_gl:
                 with self.img_lock:
-                    self.scaled_image = scaled_pil
-                    self.scaled_size = ts
                     self.img_dirty = True
             else:
-                pil_full = Image.fromarray(self.cv_frame.copy())
-                with self.img_lock:
-                    self.scaled_image = pil_full
-                    self.scaled_size = (fw, fh)
-                    self.img_dirty = True
+                ts = self.target_size
+                if ts and ts != (fw, fh):
+                    resized = cv2.resize(self.cv_frame, ts, interpolation=cv2.INTER_LINEAR)
+                    scaled_pil = Image.fromarray(resized)
+                    with self.img_lock:
+                        self.scaled_image = scaled_pil
+                        self.scaled_size = ts
+                        self.img_dirty = True
+                else:
+                    pil_full = Image.fromarray(self.cv_frame.copy())
+                    with self.img_lock:
+                        self.scaled_image = pil_full
+                        self.scaled_size = (fw, fh)
+                        self.img_dirty = True
         else:
             with self.img_lock:
                 if self.image is None or self.image.size != (fw, fh):
@@ -415,6 +425,8 @@ class ViewerSession:
         if t == "pong":
             self.rtt = (time.time() - float(m.get("ts", time.time()))) * 1000
             self.send({"t": "rtt_report", "rtt": round(self.rtt, 1)})
+        elif t == "codec_info":
+            self.encoder_name = str(m.get("encoder", ""))
         elif t == "clip":
             self.app.ui(self.app.set_clipboard_from_remote, str(m.get("text", "")))
         elif t == "chat":
@@ -725,6 +737,7 @@ class ViewerWindow:
         wrap = tk.Frame(self.win, bg="black")
         wrap.pack(fill="both", expand=True)
         self.canvas = tk.Canvas(wrap, bg="black", highlightthickness=0, cursor="arrow", takefocus=True)
+        self.gl_frame = tk.Frame(wrap, bg="black", highlightthickness=0, cursor="arrow", takefocus=True)
         self.hbar = ttk.Scrollbar(wrap, orient="horizontal", command=self.canvas.xview)
         self.vbar = ttk.Scrollbar(wrap, orient="vertical", command=self.canvas.yview)
         self.canvas.configure(xscrollcommand=self.hbar.set, yscrollcommand=self.vbar.set)
@@ -732,18 +745,39 @@ class ViewerWindow:
         wrap.rowconfigure(0, weight=1)
         wrap.columnconfigure(0, weight=1)
         self.wrap = wrap
+        self.gl_view = GLVideoView(self.gl_frame) if (HAS_GL and self.app.cfg["hw_accel"]) else None
+        self._gl_active = False
 
-        c = self.canvas
-        c.bind("<Motion>", self._on_motion)
-        for n, name in ((1, "left"), (2, "middle"), (3, "right")):
-            c.bind(f"<ButtonPress-{n}>", lambda e, b=name: self._on_button(e, b, True))
-            c.bind(f"<ButtonRelease-{n}>", lambda e, b=name: self._on_button(e, b, False))
-        c.bind("<MouseWheel>", self._on_wheel)
-        c.bind("<Shift-MouseWheel>", lambda e: self._on_wheel(e, True))
-        c.bind("<Configure>", lambda e: self._force_redraw())
+        for w in (self.canvas, self.gl_frame):
+            w.bind("<Motion>", self._on_motion)
+            for n, name in ((1, "left"), (2, "middle"), (3, "right")):
+                w.bind(f"<ButtonPress-{n}>", lambda e, b=name: self._on_button(e, b, True))
+                w.bind(f"<ButtonRelease-{n}>", lambda e, b=name: self._on_button(e, b, False))
+            w.bind("<MouseWheel>", self._on_wheel)
+            w.bind("<Shift-MouseWheel>", lambda e: self._on_wheel(e, True))
+            w.bind("<Configure>", lambda e: self._force_redraw())
+        self.gl_frame.bind("<Expose>", lambda e: self._force_redraw())
         self.win.bind("<KeyPress>", self._on_key_down)
         self.win.bind("<KeyRelease>", self._on_key_up)
         self.win.bind("<FocusOut>", self._on_focus_out)
+
+    def _set_gl_active(self, active):
+        if active == self._gl_active:
+            return
+        self._gl_active = active
+        self.s.use_gl = active
+        if active:
+            self.canvas.grid_remove()
+            self.hbar.grid_remove()
+            self.vbar.grid_remove()
+            self.gl_frame.grid(row=0, column=0, sticky="nsew")
+            self.gl_frame.focus_set()
+        else:
+            self.gl_frame.grid_remove()
+            self.canvas.grid(row=0, column=0, sticky="nsew")
+            self.canvas.focus_set()
+        if hasattr(self, "hud_label") and self.hud_label.winfo_ismapped():
+            self.hud_label.lift()
 
     # ------------------------------------------------------------------ toolbar actions
     def _on_monitor(self, _e=None):
@@ -781,12 +815,13 @@ class ViewerWindow:
 
     def _show_hud(self, text, timeout=0):
         if not hasattr(self, "hud_label"):
-            self.hud_label = tk.Label(self.canvas, text="", bg="#1e1f24", fg="white",
+            self.hud_label = tk.Label(self.wrap, text="", bg="#1e1f24", fg="white",
                                       font=("Segoe UI", 10, "bold"), padx=14, pady=8,
                                       relief="flat", bd=1, highlightthickness=1,
                                       highlightbackground="#00e676")
         self.hud_label.configure(text=text)
         self.hud_label.place(relx=0.5, y=20, anchor="n")
+        self.hud_label.lift()
         if timeout > 0:
             self.win.after(timeout, self._hide_hud)
 
@@ -885,6 +920,7 @@ class ViewerWindow:
             cur = "arrow"
         try:
             self.canvas.configure(cursor=cur)
+            self.gl_frame.configure(cursor=cur)
         except tk.TclError:
             pass
 
@@ -965,6 +1001,36 @@ class ViewerWindow:
             self.canvas.create_polygon(pts, fill="white", outline="black", width=1, tags="cursor")
 
     def _render(self):
+        want_gl = bool(
+            self.gl_view is not None
+            and self.fit.get()
+            and self.zoom_level == 1.0
+            and not self.show_cursor.get()
+        )
+        if want_gl:
+            with self.s.img_lock:
+                rgb_ref = self.s.cv_frame
+                if rgb_ref is not None:
+                    fh, fw = rgb_ref.shape[:2]
+                    self.s.img_dirty = False
+            if rgb_ref is not None:
+                self._set_gl_active(True)
+                cw = max(1, self.gl_frame.winfo_width())
+                ch = max(1, self.gl_frame.winfo_height())
+                scale = min(cw / fw, ch / fh)
+                dw, dh = max(1, int(fw * scale)), max(1, int(fh * scale))
+                ox, oy = (cw - dw) // 2, (ch - dh) // 2
+                self.scale = scale
+                self.offset = (ox, oy)
+                self.disp_size = (dw, dh)
+                if self.gl_view.render(rgb_ref, cw, ch, ox, oy, dw, dh):
+                    return
+                # OpenGL init/render failed -> fallback to Tkinter Canvas
+                self.gl_view.destroy()
+                self.gl_view = None
+                self._set_gl_active(False)
+
+        self._set_gl_active(False)
         cw, ch = max(1, self.canvas.winfo_width()), max(1, self.canvas.winfo_height())
         with self.s.img_lock:
             if self.s.cv_frame is not None:
@@ -1027,6 +1093,9 @@ class ViewerWindow:
         rtt_val = self.s.rtt
         rtt_str = f"{rtt_val:.0f} мс" if rtt_val is not None else "—"
         codec_str = "H.264" if self.s.codec == "h264" else "JPEG"
+        if self.s.encoder_name:
+            codec_str = f"{codec_str} ({self.s.encoder_name})"
+        ren_str = "OpenGL" if self._gl_active else "Canvas"
         if self.recording and self.s.rec_started_at:
             el = int(time.time() - self.s.rec_started_at)
             try:
@@ -1034,7 +1103,7 @@ class ViewerWindow:
             except tk.TclError:
                 pass
         try:
-            self.stats.configure(text=f"{codec_str}  {fps:4.1f} к/с   {kbps:6.0f} КБ/с   пинг {rtt_str}")
+            self.stats.configure(text=f"{codec_str} • {ren_str}  {fps:4.1f} к/с   {kbps:6.0f} КБ/с   пинг {rtt_str}")
         except tk.TclError:
             return
         self._last_stats = (now, self.s.frames, recv)
@@ -1045,8 +1114,12 @@ class ViewerWindow:
         return self.s.perms.get("control") and not self.view_only.get() and not self.ended
 
     def _norm(self, e):
-        x = self.canvas.canvasx(e.x) - self.offset[0]
-        y = self.canvas.canvasy(e.y) - self.offset[1]
+        if self._gl_active:
+            x = e.x - self.offset[0]
+            y = e.y - self.offset[1]
+        else:
+            x = self.canvas.canvasx(e.x) - self.offset[0]
+            y = self.canvas.canvasy(e.y) - self.offset[1]
         dw, dh = getattr(self, "disp_size", (1, 1))
         return min(max(x / dw, 0.0), 1.0), min(max(y / dh, 0.0), 1.0)
 
@@ -1078,7 +1151,7 @@ class ViewerWindow:
         self.pending_move = None
 
     def _on_button(self, e, button, down):
-        self.canvas.focus_set()
+        (self.gl_frame if self._gl_active else self.canvas).focus_set()
         if not self.s.perms.get("control") or self.view_only.get() or self.ended:
             return
         nx, ny = self._norm(e)
@@ -1177,6 +1250,9 @@ class ViewerWindow:
         if self.key_hook:
             self.key_hook.stop()
             self.key_hook = None
+        if self.gl_view:
+            self.gl_view.destroy()
+            self.gl_view = None
         self.chat.destroy()
         if self.s.file_manager:
             self.s.file_manager.destroy()

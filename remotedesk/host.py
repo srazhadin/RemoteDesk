@@ -411,9 +411,11 @@ class HostSession(threading.Thread):
 
     # ------------------------------------------------------------------ screen streaming
     def _capture_loop(self):
-        enc = H264Encoder() if self.codec == "h264" else ScreenEncoder()
+        hw_accel = bool(self.service.cfg["hw_accel"])
+        enc = H264Encoder(hw_accel=hw_accel) if self.codec == "h264" else ScreenEncoder()
         pkt_kind = b"H" if self.codec == "h264" else b"F"
         seq = 0
+        last_enc_name = None
         try:
             while not self._stop.is_set():
                 if self._pending_quality:
@@ -443,11 +445,16 @@ class HostSession(threading.Thread):
                     # desktop switch (UAC / lock screen) - recreate capturer
                     time.sleep(0.5)
                     enc.close()
-                    enc = H264Encoder() if self.codec == "h264" else ScreenEncoder()
+                    enc = H264Encoder(hw_accel=hw_accel) if self.codec == "h264" else ScreenEncoder()
+                    last_enc_name = None
                     continue
                 if frame is None:
                     self._stop.wait(0.002 if enc.using_dxcam else min(0.012, 1.0 / enc.fps))
                     continue
+                enc_name = getattr(enc, "encoder_name", "")
+                if enc_name and enc_name != last_enc_name:
+                    last_enc_name = enc_name
+                    self.send_safe({"t": "codec_info", "encoder": enc_name})
                 with self._cond:
                     self._inflight += 1
                 self.conn.send(pkt_kind, frame)

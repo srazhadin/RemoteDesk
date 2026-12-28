@@ -35,6 +35,7 @@ DEFAULTS = {
     "direct_port": DIRECT_PORT,
     "accept_incoming": True,
     "quality": "auto",
+    "hw_accel": True,
     "github_repo": GITHUB_REPO,
     "auto_check_updates": True,
     "minimize_to_tray": True,

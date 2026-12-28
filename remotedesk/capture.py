@@ -290,8 +290,10 @@ class H264Encoder(_BaseCapture):
         (0.70, 30, 900, 30),    # 3: Slow WAN / 4G (>=150 ms)
     )
 
-    def __init__(self):
+    def __init__(self, hw_accel=True):
         super().__init__()
+        self.hw_accel = bool(hw_accel)
+        self.encoder_name = "CPU"
         self._enc = None
         self._enc_size = None
         self._pts = 0
@@ -309,24 +311,40 @@ class H264Encoder(_BaseCapture):
 
     def _open_codec(self, w, h):
         self._close_codec()
-        enc = av.CodecContext.create("libx264", "w")
-        enc.width = w
-        enc.height = h
-        enc.pix_fmt = "yuv420p"
-        enc.time_base = Fraction(1, max(1, min(144, self.fps)))
-        enc.bit_rate = self.bitrate_kbps * 1000
-        enc.gop_size = 120
-        enc.max_b_frames = 0
-        enc.options = {
+        candidates = []
+        if self.hw_accel:
+            candidates.extend([
+                ("h264_nvenc", "NVENC", {"preset": "p1", "tune": "ull", "zerolatency": "1", "delay": "0"}),
+                ("h264_amf", "AMF", {"usage": "ultralowlatency", "quality": "speed"}),
+                ("h264_qsv", "QSV", {"preset": "veryfast"}),
+            ])
+        candidates.append(("libx264", "CPU", {
             "preset": "ultrafast",
             "tune": "zerolatency",
             "crf": str(self.crf),
             "threads": "auto",
-        }
-        enc.open()
-        self._enc = enc
-        self._enc_size = (w, h)
-        self._pts = 0
+        }))
+        tb = Fraction(1, max(1, min(144, self.fps)))
+        for codec_name, label, opts in candidates:
+            try:
+                enc = av.CodecContext.create(codec_name, "w")
+                enc.width = w
+                enc.height = h
+                enc.pix_fmt = "yuv420p"
+                enc.time_base = tb
+                enc.bit_rate = self.bitrate_kbps * 1000
+                enc.gop_size = 120
+                enc.max_b_frames = 0
+                enc.options = dict(opts)
+                enc.open()
+                self._enc = enc
+                self._enc_size = (w, h)
+                self._pts = 0
+                self.encoder_name = label
+                return
+            except Exception:
+                continue
+        raise RuntimeError("Не удалось инициализировать H.264 кодек")
 
     def set_quality(self, preset):
         super().set_quality(preset)
@@ -414,7 +432,17 @@ class H264Encoder(_BaseCapture):
             except Exception:
                 pass
 
-        pkts = self._enc.encode(vf)
+        try:
+            pkts = self._enc.encode(vf)
+        except Exception:
+            if self.encoder_name != "CPU":
+                self.hw_accel = False
+                self._open_codec(fw, fh)
+                vf.pts = 0
+                self._pts = 1
+                pkts = self._enc.encode(vf)
+            else:
+                raise
         data = b"".join(bytes(p) for p in pkts)
         if not data:
             return None

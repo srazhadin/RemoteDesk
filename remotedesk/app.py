@@ -887,7 +887,7 @@ class SettingsDialog:
         w.resizable(False, False)
         w.transient(app.root)
         w.grab_set()
-        center(w, 550, 620, app.root)
+        center(w, 550, 650, app.root)
         frm = ttk.Frame(w, style="Panel.TFrame", padding=18)
         frm.pack(fill="both", expand=True)
         frm.columnconfigure(1, weight=1)
@@ -901,6 +901,7 @@ class SettingsDialog:
             "github_repo": tk.StringVar(value=cfg["github_repo"]),
             "auto_check_updates": tk.BooleanVar(value=bool(cfg["auto_check_updates"])),
             "minimize_to_tray": tk.BooleanVar(value=bool(cfg["minimize_to_tray"])),
+            "hw_accel": tk.BooleanVar(value=bool(cfg["hw_accel"])),
             "unattended_pw": tk.StringVar(value=""),
         }
         self._clear_unattended = False
@@ -959,6 +960,12 @@ class SettingsDialog:
         r += 1
         ttk.Checkbutton(frm, text="Сворачивать в системный трей при закрытии окна",
                         variable=self.vars["minimize_to_tray"]).grid(
+            row=r, column=1, sticky="w", padx=(8, 0), pady=(0, 4)
+        )
+
+        r += 1
+        ttk.Checkbutton(frm, text="Аппаратное ускорение GPU (NVENC / AMF / QSV + OpenGL)",
+                        variable=self.vars["hw_accel"]).grid(
             row=r, column=1, sticky="w", padx=(8, 0), pady=(0, 6)
         )
 
@@ -1075,6 +1082,7 @@ class SettingsDialog:
         cfg["github_repo"] = gh
         cfg["auto_check_updates"] = bool(self.vars["auto_check_updates"].get())
         cfg["minimize_to_tray"] = bool(self.vars["minimize_to_tray"].get())
+        cfg["hw_accel"] = bool(self.vars["hw_accel"].get())
         new_pw = self.vars["unattended_pw"].get().strip()
         if self._clear_unattended:
             cfg.set_unattended_password("")
